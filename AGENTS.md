@@ -1,6 +1,6 @@
 # Working on ai_buddy
 
-Help lab members turn a question about genetic data into an analysis they can understand, check and repeat. See [PLAN.md](PLAN.md) for the approved design and [coding assignments](PLAN.md#coding-assignments).
+Help lab members turn a question about genetic data into an analysis they can understand, check and repeat. See [PLAN.md](PLAN.md) for the approved design.
 
 ## Keep the projects separate
 

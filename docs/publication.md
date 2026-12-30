@@ -53,11 +53,11 @@ protection of `main` have been verified. In an authorized process only,
 provide `AI_BUDDY_GITHUB_TOKEN` privately. Use the same persistent local
 directory with permissions `0700` for `GitHub(directory, authorized=True)`
 and `Publisher(directory, github)`. Keep publication receipts outside
-the public repository. If the request uses a [staged catalog](handoff.md#carry-a-staged-pin-into-the-next-request),
+the public repository. If the request uses a [staged catalog](handoff.md#use-a-staged-catalog-for-the-next-request),
 give the publisher the same trusted file with `catalog_path=snapshot`.
 
-- After [independent checks](handoff.md#5-inspect-and-check-a-candidate)
-  with the [required analysis tools](runtime.md), verify
+- After [independent checks](handoff.md#inspect-and-check-a-candidate)
+  with the [required analysis tools](handoff.md#inspect-and-check-a-candidate), verify
   `report.require_current(branch, publication=True)`. Then
   `publisher.publish(repo, branch, report)` verifies the base, exports
   only reviewed history and opens or reuses the draft pull request.
@@ -66,8 +66,8 @@ give the publisher the same trusted file with `catalog_path=snapshot`.
   The coordinator verifies the published revision again before displaying
   commands. If delivery of a push or draft is unclear, check the remote
   branch and pull request before another attempt.
-- Send the [draft email](handoff.md#8-notify-the-human-reviewer).
-  [Document and recheck the change](handoff.md#7-document-and-recheck-the-workflow)
+- Send the [draft email](handoff.md#notify-the-human-reviewer).
+  [Document and recheck the change](handoff.md#document-and-recheck)
   before publishing the final commit to the same branch and requesting
   GitHub review. Report any superseded commit to the requester.
 - After a human merges the change, [verify the merge](handoff.md#verify-a-human-merge)
@@ -89,7 +89,7 @@ so someone who used A can recognize it even if they missed B and now
 receive C. Keep a private record of which revisions each requester
 received. The reviewer notifications do not contact requesters.
 
-For the [current GitHub review status](handoff.md#8-notify-the-human-reviewer),
+For the [current GitHub review status](handoff.md#notify-the-human-reviewer),
 use `journal.live_status(pub, github)`. This reads the live service
 without sending a request or changing the delivery journal.
 
