@@ -147,7 +147,10 @@ CREATE TABLE IF NOT EXISTS calls (
     created TEXT NOT NULL, month TEXT NOT NULL, model TEXT NOT NULL,
     cap INTEGER NOT NULL, margin INTEGER NOT NULL,
     outcome TEXT NOT NULL DEFAULT 'pending',
-    estimated INTEGER, billed INTEGER, input_tokens INTEGER, output_tokens INTEGER
+    estimated INTEGER, billed INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+    match_key TEXT, input_rate INTEGER, output_rate INTEGER, estimated_input INTEGER,
+    max_tokens INTEGER, correction_of INTEGER, returned_model TEXT,
+    cache_read INTEGER, cache_created INTEGER
 );
 CREATE INDEX IF NOT EXISTS by_request ON calls(request_id);
 CREATE INDEX IF NOT EXISTS by_month ON calls(month);
@@ -155,13 +158,6 @@ CREATE INDEX IF NOT EXISTS by_month ON calls(month);
 # An estimate can increase a hold. Only a confirmed bill can release it.
 # Use the same expression for the request, UTC month and operator history.
 _COMMITTED = "COALESCE(billed, MAX(cap + margin, COALESCE(estimated, 0)))"
-
-
-# Upgrade pilot ledgers without resetting outstanding reservations.
-_EXTRA_COLUMNS = {"match_key": "TEXT", "input_rate": "INTEGER", "output_rate": "INTEGER",
-                  "estimated_input": "INTEGER", "max_tokens": "INTEGER",
-                  "correction_of": "INTEGER", "returned_model": "TEXT",
-                  "cache_read": "INTEGER", "cache_created": "INTEGER"}
 
 
 def _utcnow():
@@ -185,11 +181,6 @@ class Ledger:
             raise ValueError("Use a private local ledger directory with permissions 0700.")
         with self._connect() as db:
             db.executescript(_SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(calls)")}
-            for name, kind in _EXTRA_COLUMNS.items():
-                if name not in columns:
-                    db.execute(f"ALTER TABLE calls ADD COLUMN {name} {kind}")
 
     @contextmanager
     def _connect(self):
@@ -223,38 +214,20 @@ class Ledger:
                        (request_id, self.clock().astimezone(timezone.utc).isoformat(), amount))
 
     @staticmethod
-    def _bind(db, gap: Gap) -> str | None:
+    def _bind(db, gap: Gap) -> str:
         # Only the canonical biological specification can link a new base to a
         # previous request. Neither applicants nor models supply a billing ID.
         row = db.execute("SELECT request_id FROM bindings WHERE biology=? LIMIT 1",
                          (gap.biology,)).fetchone()
-        if row is None:
-            # Pilot rows stored only a hash. Until their original specifications
-            # are identified we cannot tell whether a new base is a paid rebase.
-            unbound = db.execute(
-                "SELECT DISTINCT c.request_id FROM calls c LEFT JOIN bindings b "
-                "ON c.request_id=b.request_id WHERE b.request_id IS NULL"
-            ).fetchall()
-            if unbound and not any(item[0] == gap.key for item in unbound):
-                return None
         key = row[0] if row else gap.key
         db.execute("INSERT OR IGNORE INTO requests(request_id) VALUES (?)", (key,))
         db.execute("INSERT OR IGNORE INTO bindings VALUES (?,?,?)", (gap.key, gap.biology, key))
         return key
 
-    @staticmethod
-    def _migration_pending(db):
-        return db.execute(
-            "SELECT 1 FROM calls c LEFT JOIN bindings b ON c.request_id=b.request_id "
-            "WHERE b.request_id IS NULL LIMIT 1"
-        ).fetchone() is not None
-
     def identify(self, gap: Gap) -> str:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             key = self._bind(db, gap)
-            if key is None:
-                raise ValueError("Identify the charged pre-upgrade requests using their original specifications.")
             return key
 
     def preflight(self, gap: Gap, correction_of: int | None = None) -> Decision:
@@ -262,8 +235,6 @@ class Ledger:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             key = self._bind(db, gap)
-            if key is None or self._migration_pending(db):
-                return Decision("migration_required", gap.key)
             reason = self._prior(db, key, correction_of)
             if reason:
                 return Decision(reason, key)
@@ -275,8 +246,7 @@ class Ledger:
 
     @staticmethod
     def _prior(db, key, correction_of):
-        # Older ledgers may have priced a nonempty generation at zero tokens.
-        # Keep its evidence intact and require a final bill before correcting.
+        # A nonempty generation reported at zero tokens needs a final bill first.
         if db.execute(
             "SELECT 1 FROM calls WHERE request_id=? AND billed IS NULL AND "
             "(estimated IS NULL OR (input_rate IS NOT NULL AND "
@@ -296,7 +266,7 @@ class Ledger:
 
     @staticmethod
     def _remaining(db, month):
-        # Clamp on read too, including months created by older clients.
+        # Clamp on read too, in case a stored allowance is higher.
         funds = db.execute("SELECT MIN(allowance,?)-other FROM months WHERE month=?",
                            (LAB_LIMIT, month)).fetchone()
         if funds is None:
@@ -314,8 +284,6 @@ class Ledger:
             now = self.clock().astimezone(timezone.utc)
             month = now.strftime("%Y-%m")
             key = self._bind(db, gap)
-            if key is None or self._migration_pending(db):
-                return Decision("migration_required", gap.key)
             reason = self._prior(db, key, correction_of)
             if reason:
                 return Decision(reason, key)

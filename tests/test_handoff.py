@@ -285,6 +285,7 @@ class HandoffTests(PrivatePilot):
         first = self.send(FakeClient("not a patch"))
         self.assertEqual(first.status, "invalid")
         self.ledger.reconcile(first.decision.call_id, Decimal("0.4"))
+        self.ledger.record_approval(first.decision.request_id, Decimal("10"))
         broken = FakeClient("unused")
         broken.reply = TimeoutError()
         second = self.send(broken, correction=first.decision.call_id, reason="patch_format")
