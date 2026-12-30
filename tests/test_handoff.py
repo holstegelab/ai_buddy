@@ -40,8 +40,8 @@ class AdapterTests(unittest.TestCase):
             with hosted_client(authorized=True) as client:
                 self.assertIs(client, factory.return_value)
             factory.assert_called_once_with(api_key="invented", base_url="https://api.anthropic.com",
-                                            timeout=60.0, max_retries=0, http_client=http.Client.return_value)
-            http.Client.assert_called_once_with(trust_env=False, follow_redirects=False, timeout=60.0)
+                                            timeout=600.0, max_retries=0, http_client=http.Client.return_value)
+            http.Client.assert_called_once_with(trust_env=False, follow_redirects=False, timeout=600.0)
             factory.return_value.close.assert_called_once_with()
             factory.side_effect = OSError("private")
             with hosted_client(authorized=True) as client:
@@ -268,6 +268,44 @@ class HandoffTests(PrivatePilot):
         self.assertEqual(self.send(client, correction=failed.decision.call_id).status, "held")
         self.assertEqual(len(client.calls), 2)
         self.assertEqual(self.branch.tip(), self.gap.revision)
+
+    def test_confirmed_free_failure_can_send_the_original_again(self):
+        client = FakeClient(sample_patch(self.source))
+        client.reply = TimeoutError()
+        first = self.send(client)
+        good = FakeClient(sample_patch(self.source))
+        self.assertEqual(self.send(good).status, "held")
+        self.ledger.reconcile(first.decision.call_id, Decimal("0"))
+        self.assertEqual(self.send(good).status, "received")
+        self.assertNotIn("Correction", good.calls[0][2][0]["content"])
+        self.assertEqual(self.send(good).status, "duplicate")
+        self.assertEqual(len(good.calls), 1)
+
+    def test_free_failure_of_a_correction_never_reopens_the_original(self):
+        first = self.send(FakeClient("not a patch"))
+        self.assertEqual(first.status, "invalid")
+        self.ledger.reconcile(first.decision.call_id, Decimal("0.4"))
+        self.ledger.record_approval(first.decision.request_id, Decimal("10"))
+        broken = FakeClient("unused")
+        broken.reply = TimeoutError()
+        second = self.send(broken, correction=first.decision.call_id, reason="patch_format")
+        self.assertEqual(second.status, "timeout")
+        self.ledger.reconcile(second.decision.call_id, Decimal("0"))
+        good = FakeClient(sample_patch(self.source))
+        self.assertEqual(self.send(good).status, "duplicate")
+        self.assertEqual(good.calls, [])
+        self.assertEqual(self.send(good, correction=second.decision.call_id, reason="patch_format").status, "received")
+
+    def test_thinking_before_the_patch_is_ignored(self):
+        thinking = SimpleNamespace(type="thinking", thinking="", signature="invented")
+        client = FakeClient(sample_patch(self.source))
+        client.reply.content.insert(0, thinking)
+        self.assertEqual(self.send(client).status, "received")
+
+    def test_only_thinking_is_not_a_patch(self):
+        client = FakeClient("unused")
+        client.reply.content = [SimpleNamespace(type="thinking", thinking="", signature="invented")]
+        self.assertEqual(self.send(client).status, "invalid")
 
     def test_bad_content_billed_but_never_applied(self):
         changes = (("stop_reason", "max_tokens"), ("role", "user"), ("type", "other"),

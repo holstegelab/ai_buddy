@@ -1,310 +1,97 @@
-# Local setup and checks
+# Using the assistant
 
-## Which environment do I need?
+## Environments
 
-| Purpose | Requirements |
+| Purpose | What you need |
 |---|---|
-| Verify the catalog and prepare commands | [environment.yml](../environment.yml) in this project, plus a local Git checkout of SNPs_buddy |
-| Ask local Llama to restate questions | A GGUF model, Linux bubblewrap (`bwrap`) with user namespaces and a trusted `llama-cpp-python` runtime. See the [CPU and GPU setup](#2-optional-local-llama). |
-| Run the cohort TSV command yourself | Python 3.10+ in the assistant environment. The script uses the standard library for this output. |
-| Operate the authorized writer | Separate optional [writer environment](../environment-writer.yml). See [hosted generation](handoff.md#hosted-generation) for setup and approval checks. |
-| Run the low-depth workflow yourself | Snakemake 7, bcftools 1.17 and `awk`. The [workflow environment](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/envs/snp_buddies.yaml) is named `snp_buddies_env`. |
-| Try a tested carrier-count branch yourself | Python 3.11 and `bcftools query` from the same `snp_buddies_env` environment. Follow the [instructions for the tested commit](publication.md). |
+| Prepare commands | [environment.yml](../environment.yml) (Python 3.10+, PyYAML 6+, Git 2.30+) and a local SNPs_buddy checkout |
+| Use local Llama | [environment-cpu.yml](../environment-cpu.yml), a GGUF model and Linux bubblewrap with user namespaces |
+| Run the cohort command | Python 3.10+. The assistant environment is enough. |
+| Run the low-depth workflow | Snakemake 7, bcftools 1.17 and `awk` from the [SNPs_buddy environment](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/envs/snp_buddies.yaml), `snp_buddies_env` |
+| Operate the Claude writer | [environment-writer.yml](../environment-writer.yml). See [hosted generation](handoff.md#hosted-generation). |
 
-The upstream environment lists both `default` and `defaults` as channels.
-Its conda solve is unverified. If setup fails, check those channels with
-the maintainer before changing a shared environment.
+A solver dry run on 30 December 2026 could resolve `snp_buddies_env` for Linux,
+but nobody has installed and tested it as a whole. If setup fails, check its two
+similar channels, `default` and `defaults`, with the maintainer.
 
-## 1. Check the reviewed snapshot
+## The reviewed catalog
 
-Run `python -m ai_buddy catalog` from the assistant directory. The default
-checkout is the sibling `../SNPs_buddy`. The [installed catalog](../ai_buddy/catalog.yaml)
-records each script's interface, assumptions, environment, outputs and
-side effects. The examples here use the [original pilot](../tests/fixtures/pilot.yaml)
-with commands for `low_dp_counts.smk` and `cohort_af_pvalues.py` and
-three scripts for manual inspection. On a newer pin, a reviewed match
-returns a command and exit code 0 even if you request a change.
+`python -m ai_buddy catalog` lists each script with its assumptions,
+outputs and side effects. Add `--search "low_dp"` for a literal text search.
+A search miss alone does not mean that new code is needed.
 
-Try `python -m ai_buddy catalog --search "low_dp"` for a case-insensitive
-literal search of the listed text. If a phrase is absent, try a synonym or
-read the full list. A search miss alone cannot establish a need for new code.
+The [catalog](../ai_buddy/catalog.yaml) is tied to one SNPs_buddy commit.
+Every lookup checks that commit and its files in your local Git history.
+Uncommitted edits never affect a recommendation, and nothing is fetched
+from GitHub.
 
-The assistant reads Git objects directly to avoid uncommitted changes
-or a provisional branch. The local `main` and, if present, the locally
-recorded `origin/main` must match the pinned commit. A session can reuse
-the tracked file list for that commit. Every lookup still verifies the
-refs, commit, trees and all file contents, including the environment
-and README. It never fetches remote updates. A successful check
-establishes agreement with local records only.
+If your local `main` or `origin/main` differs from the reviewed commit, the
+assistant tells you so. Scripts whose code and support files are the same stay
+available, and the command still uses the reviewed commit. A changed script
+stops with exit code 2, new scripts are listed as not reviewed, and change
+requests wait. A maintainer then compares the new code, assumptions and
+examples in a separate checkout before updating the catalog and its tests.
 
-If lookup fails, check `--repo` and the local Git history. For a changed
-`main`, compare the new revision in an isolated checkout with the pin.
-Recheck code, interfaces, assumptions, examples, environment and side
-effects before updating the catalog and its tests. A changed denominator
-or threshold also requires reviewing the matching logic. Leave the shared
-checkout untouched.
+To inspect a [staged catalog](handoff.md#verify-a-human-merge) after a merge,
+add `--catalog '/example/reviewed/catalog.yaml'` and point `--repo` to a
+checkout of the matching `main`.
 
-After a [verified human merge](handoff.md#verify-a-human-merge),
-maintainers can inspect a **trusted staged catalog** with `--catalog`.
-Use an isolated checkout of the matching `main`. Replace the two
-example paths below. The second command is for a merge adding the
-carrier script.
+## Match the question
 
-```bash
-repo='/example/merged/SNPs_buddy'
-snapshot='/example/reviewed/catalog.yaml'
-python -m ai_buddy catalog --repo "$repo" --catalog "$snapshot"
-python -m ai_buddy ask --repo "$repo" --catalog "$snapshot" \
-  --task carriers --ploidy diploid --missing-gt exclude --non-interactive
-```
+Only your explicit choices determine the command, also when Llama is on.
+With `--task`, you confirm the whole calculation below.
 
-For a merged depth change, repeat the lookup with
-`--task low-depth --threshold 10 --missing ignore --denominator observed --empty NA`.
-Check the merged revision, listed command example and synthetic
-expectation. For carriers, look for three carriers of allele 1 and
-one of allele 2. For depth, check the 33.33% default and the 50.00%
-observed result. The repeated question should return the matching
-command. Omit `--catalog` for the bundled snapshot. Choosing a staged
-file affects only that invocation.
+The assistant stops when your words contradict your options. It also names
+words and numbers that the calculation does not apply. At a prompt you can
+answer `yes` to continue without them. With `--non-interactive` it returns 3
+and prepares nothing. An ordinary word can be flagged too, in which case
+rephrase or leave the question out and use only the options.
 
-## 2. Optional local Llama
-
-Use `--session` to keep the model loaded for one user across follow-up
-questions. Start in the `ai_buddy` directory on Spider with the reviewed
-`../SNPs_buddy` checkout beside it. The [CPU environment](../environment-cpu.yml)
-can launch either mode. Model files and the GPU runtime are separate.
-Create the environment once. For GPU only, you can skip creation if
-you already have `ai_buddy`.
-
-```bash
-conda env create -f environment-cpu.yml
-```
-
-Keep login-node checks small. Choose **one** allocation below for
-Llama on a compute node. Skip `srun` if you already have a suitable
-allocation. Check availability with `sinfo` and `scontrol show partitions`.
-Both examples request 16 GB of host RAM for one node and two hours for
-the whole session. The [Slurm CPU count](https://slurm.schedmd.com/srun.html)
-sets the number of threads. If it is unset, match the fallback to your
-allocated CPUs.
-
-### CPU session
-
-Request a [Spider CPU allocation](https://doc.spider.surfsara.nl/en/latest/Pages/compute_on_spider.html).
-
-```bash
-srun --partition=normal --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=16G \
-  --time=02:00:00 --pty bash -il
-```
-
-In the allocated shell, run
-
-```bash
-conda activate ai_buddy_cpu
-python -m ai_buddy ask --llama cpu --session --timings \
-  --threads "${SLURM_CPUS_PER_TASK:-8}" --timeout 300
-```
-
-### GPU session
-
-For the larger model, request a [Spider GPU allocation](https://doc.spider.surfsara.nl/en/latest/Pages/gpu_on_spider.html).
-
-```bash
-srun --partition=gpu_a100_22c --gpus=a100:1 --nodes=1 --ntasks=1 \
-  --cpus-per-task=4 --mem=16G --time=02:00:00 --pty bash -il
-```
-
-The worker uses a separate CUDA runtime. In the allocated shell, use
-either `conda activate ai_buddy` or the launcher shown below.
-
-```bash
-conda activate ai_buddy_cpu
-python -m ai_buddy ask --llama gpu --session --timings \
-  --threads "${SLURM_CPUS_PER_TASK:-4}" --timeout 300 --gpu-layers -1
-```
-
-After the first question, look for `GPU offload verified` and the layer
-count. With `-1` the two counts should match. If verification fails,
-check the allocation and CUDA runtime. The worker stops on failure.
-If you choose a `gpu_a100_mig` slice instead, first check access and
-model fit in 20 GB of device memory. Reduce both the CPU request and
-thread count to at most three per slice.
-
-### Follow-up questions
-
-At the question prompt, try “What percentage of samples have low depth
-at each site?” Then ask “What if I divide by samples with reported depth
-only?” The session keeps only the last confirmed scope as a hint.
-Check the summary and confirm the biological choices each time. The
-assistant prepares commands from reviewed templates. You run them.
-Keep paths, sample identifiers and private data out of the question.
-
-Add `--timings` to `python -m ai_buddy catalog` or `python -m ai_buddy ask`
-to print elapsed seconds to standard error. Each lookup is timed, including
-one per session question. A Llama reply adds a second timing. Time spent
-typing is excluded. The first successful reply includes model loading.
-To compare warm replies, keep the same model loaded and repeat the same
-question, using `/new` before each repeat to clear the topic.
-
-- At the question prompt, use `/new` to clear the topic and keep the
-  model loaded. Use `/quit` to release it. At the shell prompt, record
-  the job ID with `echo "$SLURM_JOB_ID"` before typing `exit` to release
-  the interactive allocation started above.
-- Omit `--session` for one question, command-line analysis choices,
-  `--non-interactive` or [saving a request](#save-a-change-request).
-  For the questionnaire alone, use `python -m ai_buddy ask`.
-
-Size any whole-file analysis separately. The depth workflow uses one
-core. It creates output under the directory where you run the displayed
-setup. If you start in [job scratch](https://doc.spider.surfsara.nl/en/latest/Pages/compute_on_spider.html#using-local-scratch),
-copy verified results to approved persistent storage before exiting.
-A symlink to a shared VCF still reads the shared file.
-
-To size your next session, set `job_id` to the recorded ID in the
-original shell. Check elapsed time and peak RAM in the
-[Slurm accounting](https://slurm.schedmd.com/sacct.html) step rows
-where available.
-
-```bash
-sacct -j "${job_id:?Set job_id first}" --format=JobID,Partition,AllocCPUS,Elapsed,MaxRSS,State,ExitCode
-```
-
-### Change the model or runtime
-
-| Mode | Default runtime | Default file in `../llama/models/` |
-|---|---|---|
-| `--llama cpu` | Active Python prefix (`sys.prefix`) | `Llama-3.2-3B-Instruct-Q4_K_M.gguf` |
-| `--llama gpu` | `../llama/conda-env` | `Meta-Llama-3.1-8B-Instruct-Q5_K_M.gguf` |
-
-With either preset, add `--model "/path/to/chat.gguf"` to change the
-weights or `--runtime "/path/to/llama-env"` to select a trusted conda
-prefix. Without a preset, supply both together. The interpreter must
-resolve inside `bin/` and `lib/` must be a real directory.
-
-- `--threads` accepts 1–128 CPU threads, default 4. Stay within the allocation.
-- `--timeout` accepts a positive number of seconds up to 3,600 per reply,
-  default 120. The examples allow 300 seconds for the initial model load.
-- `--llama gpu` defaults to `--gpu-layers -1` for all layers. Request 1–1,024
-  for partial offload, for example `--gpu-layers 12`. The worker checks
-  the requested count up to the number of available layers. CPU mode uses 0.
-
-Limit each question to 4,000 characters. The UTF-8 JSON record, including
-any topic hint, must fit in 4,096 bytes and the prompt must fit the
-model context. The worker has read-only access to the runtime and
-weights, private temporary space, no network and no lab data mount.
-If isolation fails, it stops. Review and documentation each use a fresh
-[`agent_reply` worker](../ai_buddy/llama.py) without your session history.
-
-## 3. Match the question
-
-Run `python -m ai_buddy ask` to type a question at the prompt. The model
-is optional. Even with Llama, only your explicit choices determine the
-command. Check the scope and desired output before confirming them.
-In a batch command, `--task` confirms both. The assistant checks common
-conflicts between the question and your options. When it flags a conflict,
-read the calculation and clarify the choice. A batch command returns 3
-without preparing a command or saving a request.
-
-| If you ask for | Check before continuing |
+| If you ask for | Check |
 |---|---|
-| Depth from `INFO/DP` | This is a site-level value. Both the low-depth count and cohort depth filter use per-sample `FORMAT/DP`. |
-| Low DP at or below 10 reads | `--threshold 10` counts only depths below 10. For cohort AF, `--min-dp 30` includes calls at exactly 30 reads. |
-| Low DP excluding missing values from the denominator | Use `--denominator observed`, then decide what to do if all depths are missing. |
-| Carriers among cases only | The proposed script uses all sample columns. A cases-only count needs separate review. |
-| Cohort AF for PASS records with minimum DP 50 | The pinned script ignores FILTER. Confirm the input was filtered as intended and set `--min-dp 50` for an inclusive cutoff. |
-
-These wording checks cannot interpret every qualification. Review the
-calculation even if no conflict is flagged.
-
-### Spider workshop
-
-For the [two workshop dialogues](../ai_buddy/SUGGESTIONS.md#ten-minute-demo-and-fallback)
-at the original pin, expect exit code 0 for cohort AF with `--min-dp 0`,
-4 for a whole-file carrier preview and 3 if you decline the proposed
-scope. Leave out `--queue` and stop at the recommendation.
-
-**The conflicting examples should now stop.** A cases-only carrier
-request or a PASS-only cohort comparison asking for DP 50 with
-`--min-dp 30` should return 3 with no command or saved request.
-The earlier review records the behavior before this fix.
-
-The workstation rehearsal used the original pin and invented paths.
-The three dialogues returned 0, 4 and 3. The two conflicts above and a
-low-depth question excluding missing values with `--denominator all`
-each returned 3. A carrier request with no depth filter returned 4.
-The test queue stayed empty throughout.
+| Depth from `INFO/DP` | That is a site value. Both calculations use per-sample `FORMAT/DP`. |
+| Depth at or below 10 | `--threshold 10` counts only depths below 10. The cohort option `--min-dp 30` includes 30. |
+| Cases only, a region or PASS records | No calculation selects these. Filter your input first. |
 
 ### Low depth
 
 | Option | Meaning |
 |---|---|
-| `--task low-depth` | Confirm a count and percentage per VCF record across the whole file with no other filters or sample subsets. |
-| `--threshold 10` | Count depths strictly below the supplied positive integer, measured in reads. |
-| `--missing ignore` | Exclude missing depths from the low count. Use `low` to count them as low. |
-| `--denominator all` | Divide by all samples. Use `observed` to count only samples with reported depth. |
-| `--empty NA` | With `observed`, keep records with no reported depth and mark the percentage undefined. Other choices are `skip` (omit the row) and `zero` (report 0%). |
-| `--non-interactive` | Show unresolved choices and stop instead of prompting. |
-| `--vcf '/example/demo.vcf'` | Optional. If supplied, use a printable absolute path ending in `.vcf` or `.vcf.gz`, including for a change request. Keep paths out of the model question. |
+| `--task low-depth` | Count and percentage per VCF record, across the whole file, with no other filters or sample subsets |
+| `--threshold 10` | Count depths strictly below this number of reads |
+| `--missing ignore` | Leave missing depths out of the low count. `low` counts them as low. |
+| `--denominator all` | Divide by all samples. `observed` divides by samples with a reported depth. |
+| `--empty NA` | With `observed`, what to report if every depth is missing. `skip` omits the row, `zero` reports 0%. |
+| `--vcf '/example/demo.vcf'` | Optional absolute path ending in `.vcf` or `.vcf.gz` |
 
-For example, try a different denominator.
+The [reviewed workflow](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/low_dp_counts.smk)
+divides by all samples and reports 0.00% when every depth is missing. It
+ignores genotype and quality flags, so a missing genotype with depth 0 counts
+as low. Two records at one position give two rows. For the invented depths
+`8, 10, .` at `chr1` position 101, expect this row in
+`demo.low_dp_counts.tsv`. The columns have no header and give the contig,
+1-based position, low count and percentage.
 
-```bash
-python -m ai_buddy ask --task low-depth --threshold 10 \
-  --missing ignore --denominator observed --non-interactive
+```text
+chr1	101	1	33.33%
 ```
 
-Expect 50.00% for `8, 10, .` and exit code 3. With no reported depths,
-the denominator would be zero, so the assistant asks for `--empty`.
-Adding `--empty NA` resolves that question and produces exit code 4.
-Combining `low` with `observed` is invalid
-because the numerator would count samples excluded from the denominator.
-For the reviewed `all` definition, omit `--empty`. All-missing depths
-already give 0.00%.
+To run the displayed commands:
 
-### Save a change request
+1. Start in a writable directory on the machine that has your VCF. The setup
+   creates a fresh directory, exports the workflow from the reviewed commit
+   and links your VCF under a safe name. A stem with unsafe characters
+   becomes `input`. If you left out `--vcf`, paste the path without quotes
+   when asked. The link is then named `demo.vcf`.
+   The workflow uses the name before the first dot. Keep runs separate
+   because `demo.vcf` and `demo.filtered.vcf` both produce
+   `demo.low_dp_counts.tsv`.
+2. Run the Snakemake **dry run** and check the input, rule and output. Stop
+   on any error. The full run scans the whole VCF.
+3. Compare the first rows with the printed `bcftools query` check.
 
-Two requests can be queued locally. The first would change
-`low_dp_counts.smk` to support the whole-file `FORMAT/DP < 10`
-calculation with `ignore`, `observed` and `NA`. The second would add
-a [carrier counts script](#carrier-counts). Other differences need
-separate inspection. An exact match always gives the command. A missing
-answer, failed lookup or ambiguous question cannot justify requesting
-code.
-
-Add `--request-change` for a preview. To save it, add `--queue` with a
-private directory on approved persistent storage. Use the example
-below if your home directory is persistent. Otherwise change
-`queue_dir` first. Keep it outside the checkout and Spider's temporary
-`$TMPDIR`.
-
-```bash
-queue_dir="$HOME/.ai_buddy-pending"
-mkdir -p -m 0700 -- "$queue_dir"
-```
-
-Once the directory is ready, run only the command for your request.
-For [carriers](#carrier-counts), skip the depth example below.
-
-```bash
-python -m ai_buddy ask --task low-depth --threshold 10 \
-  --missing ignore --denominator observed --empty NA \
-  --request-change --queue "${queue_dir:?Set queue_dir first}" --non-interactive
-```
-
-Expect exit code 4 and `Queued locally`. **Dispatcher intake is
-unconfirmed.** The [queue](../ai_buddy/queue.py) stores one `<key>.json`
-per specification. It contains the reviewed revision and agreed
-calculation, excluding private paths, questions and model suggestions.
-Keep the directory private (`0700`) and the file owner-only (`0600`).
-Identical requests reuse the same valid file.
-
-If the dispatcher cannot read your private directory, transfer only
-the unchanged `<key>.json` and full key through the lab's approved
-private channel. Keep the directory permissions intact. Before leaving
-Spider, confirm the [dispatcher](handoff.md#open-a-pending-request-locally)
-has validated the request and retained its own copy. Without confirmation,
-keep the file and treat the request as saved only on your machine.
-Saving contacts no service and grants no spending approval.
+Avoid region mode on original files. It forces compression and indexing
+beside the input and reuses a fixed temporary file name.
 
 ### Cohort allele frequencies
 
@@ -370,18 +157,13 @@ each alternate allele. The cohort tool counts ALT copies to estimate
 allele frequencies. A sample with `1/1` contributes two copies to that
 calculation and one carrier to the requested count.
 
-To save this request, first set up the [persistent private
-queue](#save-a-change-request). In the same shell, run
-
 ```bash
 python -m ai_buddy ask --task carriers --ploidy diploid \
-  --missing-gt exclude --request-change --queue "${queue_dir:?Set queue_dir first}" \
-  --non-interactive
+  --missing-gt exclude --request-change --non-interactive
 ```
 
-At the pinned revision, expect exit code 4 and a saved specification.
-Omit `--queue` and its argument to preview it. The optional `--vcf` path
-must be absolute and end in `.vcf`. Compressed inputs are unsupported.
+At the pinned revision this previews a request for a new script and returns
+exit code 4. The optional `--vcf` path must be absolute and end in `.vcf`.
 
 The agreed input is a plain, uncompressed multi-sample VCF with a
 `FORMAT/GT` declaration in the header. For each record, count each sample
@@ -408,10 +190,132 @@ for a record, each ALT gets zero carriers. A VCF with only a header gives
 a header-only table. This is a predicted example. Use a fresh output path
 and allow for a full VCF scan when running a [tested branch](publication.md).
 See the
-[independent checks](handoff.md#9-check-a-new-carrier-count-script)
+[independent checks](handoff.md#expected-carrier-results)
 for the proposed command and edge cases.
 
-### Exit codes
+## Save a change request
+
+Two requests can be saved. One adds `--denominator observed --empty NA` to the
+low-depth workflow at 10 reads with missing values ignored. The other adds the
+[carrier script](#carrier-counts). Anything else needs a separate discussion.
+
+`--request-change` shows a preview. Add `--queue` to save it in a private
+directory that persists. On Spider, avoid `$TMPDIR`, which is deleted with
+the allocation.
+
+```bash
+queue_dir="$HOME/.ai_buddy-pending"
+mkdir -p -m 0700 -- "$queue_dir"
+python -m ai_buddy ask --task low-depth --threshold 10 \
+  --missing ignore --denominator observed --empty NA \
+  --request-change --queue "$queue_dir" --non-interactive
+```
+
+Expect exit code 4 and `Queued locally`. The saved `<key>.json` holds the
+reviewed commit and the agreed calculation, without paths or your question.
+It contacts nobody and spends nothing.
+
+**The dispatcher does not have your request yet.** Send the operator the
+unchanged file and its full key through the lab's approved private channel,
+and keep your copy until they confirm [intake](handoff.md#open-a-pending-request).
+The key alone cannot retrieve the file.
+
+## Optional local Llama
+
+`--session` keeps the model loaded across follow-up questions. The
+[CPU environment](../environment-cpu.yml) can launch either mode. Create it
+once. Model files and the GPU runtime are separate.
+
+```bash
+conda env create -f environment-cpu.yml
+```
+
+Run Llama on a compute node. The examples ask for two hours and 16 GB of host
+RAM. Check availability with `sinfo`.
+
+### CPU session
+
+Request a [Spider CPU allocation](https://doc.spider.surfsara.nl/en/latest/Pages/compute_on_spider.html).
+
+```bash
+srun --partition=normal --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=16G \
+  --time=02:00:00 --pty bash -il
+```
+
+In the allocated shell, run
+
+```bash
+conda activate ai_buddy_cpu
+python -m ai_buddy ask --llama cpu --session --timings \
+  --threads "${SLURM_CPUS_PER_TASK:-8}" --timeout 300
+```
+
+### GPU session
+
+For the larger model, request a [Spider GPU allocation](https://doc.spider.surfsara.nl/en/latest/Pages/gpu_on_spider.html).
+
+```bash
+srun --partition=gpu_a100_22c --gpus=a100:1 --nodes=1 --ntasks=1 \
+  --cpus-per-task=4 --mem=16G --time=02:00:00 --pty bash -il
+```
+
+In the allocated shell, run
+
+```bash
+conda activate ai_buddy_cpu
+python -m ai_buddy ask --llama gpu --session --timings \
+  --threads "${SLURM_CPUS_PER_TASK:-4}" --timeout 300 --gpu-layers -1
+```
+
+After the first question, look for `GPU offload verified` and the layer
+count. With `-1` the two counts should match. If verification fails,
+check the allocation and CUDA runtime. The worker stops on failure.
+If you choose a `gpu_a100_mig` slice instead, first check access and
+model fit in 20 GB of device memory. Reduce both the CPU request and
+thread count to at most three per slice.
+
+### Follow-up questions
+
+Try “What percentage of samples have low depth at each site?” and then “What if
+I divide by samples with reported depth only?” The session keeps only the last
+confirmed topic as a hint. You confirm the biological choices each time. Keep
+paths and sample identifiers out of the question.
+
+- `/new` clears the topic and `/quit` releases the model. Then type `exit` to
+  release the allocation.
+- If Llama gives an unusable reply, the session continues with the
+  questionnaire. If the worker stops or times out, the session ends.
+- `--timings` prints lookup and reply times. The first reply includes loading.
+- Leave out `--session` to pass analysis choices as options or to
+  [save a request](#save-a-change-request).
+
+Size the analysis job separately. The depth workflow uses one core.
+
+### Change the model or runtime
+
+| Mode | Default runtime | Default file in `../llama/models/` |
+|---|---|---|
+| `--llama cpu` | Active Python prefix (`sys.prefix`) | `Llama-3.2-3B-Instruct-Q4_K_M.gguf` |
+| `--llama gpu` | `../llama/conda-env` | `Meta-Llama-3.1-8B-Instruct-Q5_K_M.gguf` |
+
+With either preset, add `--model "/path/to/chat.gguf"` to change the
+weights or `--runtime "/path/to/llama-env"` to select a trusted conda
+prefix. Without a preset, supply both together. The interpreter must
+resolve inside `bin/` and `lib/` must be a real directory.
+
+- `--threads` accepts 1–128 CPU threads, default 4. Stay within the allocation.
+- `--timeout` accepts a positive number of seconds up to 3,600 per reply,
+  default 120. The examples allow 300 seconds for the initial model load.
+- `--llama gpu` defaults to `--gpu-layers -1` for all layers. Request 1–1,024
+  for partial offload, for example `--gpu-layers 12`. The worker checks
+  the requested count up to the number of available layers. CPU mode uses 0.
+
+Questions can have up to 4,000 characters. The question and topic hint together must fit in
+4,096 bytes as one JSON record. The worker reads only the runtime
+and weights. It has no network and no access to lab data. If isolation fails,
+it stops.
+
+## Exit codes
 
 These codes describe individual commands. In a session, read each
 response at the prompt. A normal `/quit` returns 0.
@@ -420,92 +324,18 @@ response at the prompt. A normal `/quit` returns 0.
 |---|---|
 | 0 | Catalog listed or searched, or an exact match was displayed. |
 | 2 | Invalid input, lookup or model failure, or interrupted clarification. Check the message. |
-| 3 | More information or manual review of candidates is needed. |
+| 3 | More information is needed, or part of the question is not covered. |
 | 4 | No exact match. Read the message to distinguish a mismatch, a local preview or a saved request. |
 
-### Check the displayed low-depth commands
+## Optional Linux worker check
 
-1. Prepare commands on the machine where you intend to run them, so the
-   checkout and input paths are correct. Supply `--vcf` with a quoted path
-   to let the assistant handle spaces and shell metacharacters. Keep the
-   printed commands private.
-2. In one Bash shell, start from a writable directory. The printed setup
-   creates a fresh directory, exports the workflow and environment from
-   the exact Git revision, and links the VCF under a safe local name.
-   The workflow uses the name before the first dot. Keep runs separate
-   because `demo.vcf` and `demo.filtered.vcf` both produce
-   `demo.low_dp_counts.tsv`. The workflow inserts paths unquoted, so a
-   stem with unsafe characters becomes `input`.
-   Without `--vcf`, paste the absolute path as plain text at the Bash
-   prompt. The link is then named `demo.vcf`.
-3. Use the printed environment setup and run the targeted Snakemake
-   **dry run**. Inspect the input, rule and expected output. Stop on any
-   error. The subsequent full run scans the entire VCF, which may take
-   considerable time on large files. Avoid region mode. It forces
-   compression and indexing beside the input and reuses a temporary filename.
-4. Compare the first rows with the printed `bcftools query` check. Count
-   reported depths below 10. A missing genotype with `FORMAT/DP` of 0
-   still counts as low. For the default `all` mode, divide by the
-   number of sample columns. For a verified `observed` revision, divide
-   by the number of reported depths and expect `NA` when none are
-   reported. Multiply a defined fraction by 100 and check two decimals.
-
-For synthetic sample depths `8, 10, .`, expect this row in
-`demo.low_dp_counts.tsv` with the default `all` denominator.
-
-```text
-chr1	101	1	33.33%
-```
-
-The headerless columns give the contig, 1-based position, low-depth
-sample count and percentage. Each VCF record has its own row, even
-when two records share a position.
-
-## Offline checks
-
-From the assistant directory with `ai_buddy` active, run
-
-```bash
-python -m unittest tests.test_catalog tests.test_cohort tests.test_cli \
-  tests.test_llama tests.test_llama_session
-```
-
-These checks can skip cases when the sibling checkout is missing. For
-release, use the [full rehearsal with no skips](handoff.md#run-offline-checks).
-The [historical pilot](../tests/fixtures/pilot.yaml) keeps the original
-examples reproducible as the installed catalog changes. Where available,
-the cohort checks use that exact Git revision, verify the script digest
-and try invented inputs in a temporary directory. They distinguish the
-two known statistical errors from the valid two-ALT example, which gave
-AF 0.25 and 0.75 and one unusable call in three. Llama tests use simulated
-replies.
-
-An earlier check of the displayed depth commands used Snakemake 7.32.4
-and bcftools 1.19 on a synthetic VCF. The `8, 10, .` row gave 33.33%, and
-an all-missing record gave 0.00%. Publication requires a separate
-[isolated check with bcftools 1.17](runtime.md). See the
-[full offline checks](handoff.md#run-offline-checks) for the dispatcher,
-carrier and depth tests, publication rehearsal and simulated human review.
-
-### Optional Linux worker check
-
-A Linux-64 conda dry run of `environment-cpu.yml` selected
-`llama-cpp-python` 0.3.38 and `llama.cpp` 13209 (CPU MKL build)
-without CUDA. This checked dependency resolution only.
-
-From the project root, run the [worker check](../tests/check_llama_worker.py)
-with bubblewrap and user namespaces enabled. Use the system Python 3.10+
-with its standard library under `/usr/lib`. Other layouts skip the test.
+From the project root, check the isolated Llama worker with a stub model.
+It needs bubblewrap and a system Python 3.10+ under `/usr/lib`.
 
 ```bash
 /usr/bin/python3 -Bs -W error -m unittest -v tests.check_llama_worker
 ```
 
-This check passed on the workstation. The real bubblewrap worker used
-a temporary Python runtime, a stub `llama_cpp` module and fake weights.
-Each simulated mode handled three questions with one model load.
-The test simulated GPU device mounts and layer counts. Review and
-documentation ran in separate sessions with 17,000-character prompts.
-The worker rejected a truncated reply and had no access to the test
-environment variable or private file. Real GGUF inference, GPU offload
-and Spider execution remain unverified.
+This passed on the workstation. Real GGUF inference, GPU offload and Spider
+still need a check. See [the full offline checks](handoff.md#run-offline-checks)
+for everything else.

@@ -46,10 +46,11 @@ python -m ai_buddy ask --task low-depth --threshold 10 \
 ```
 
 > [!NOTE]
-> Lookup stops if local `main` or the locally recorded `origin/main` differs
-> from the [reviewed revision](ai_buddy/catalog.yaml). Even a new clone
-> can be ahead. Follow the [snapshot checks](docs/local.md#1-check-the-reviewed-snapshot)
-> before using a different revision.
+> If local `main` or the locally recorded `origin/main` differs from the
+> [reviewed revision](ai_buddy/catalog.yaml), the assistant tells you.
+> Unchanged scripts stay available at the reviewed revision and changed
+> scripts stop. Even a new clone can be ahead. See
+> [the reviewed catalog](docs/local.md#the-reviewed-catalog).
 
 ## Why the denominator matters
 
@@ -65,7 +66,7 @@ changes the predicted percentage.
 The first example prints a separate Snakemake dry run and a full command
 for [low_dp_counts.smk](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/low_dp_counts.smk).
 Inspect the dry run before scanning a whole VCF. See the
-[expected TSV and checks](docs/local.md#check-the-displayed-low-depth-commands).
+[expected TSV and checks](docs/local.md#low-depth).
 
 To preview the second calculation, choose what happens when every depth
 is missing. Here `NA` keeps the record and marks the percentage undefined.
@@ -78,6 +79,12 @@ python -m ai_buddy ask --task low-depth --threshold 10 \
 
 An [exit code](docs/local.md#exit-codes) of **4** is expected for this
 preview. Exit code **3** means the assistant needs clarification.
+
+If your chosen options do not cover part of your question, such as "fewer
+than 20 reads" when you chose 10, the assistant names it. At a prompt it
+asks whether to continue. With `--non-interactive` it stops with exit code 3.
+These checks can miss an unusual phrasing, so compare the printed
+calculation with what you meant.
 
 ## Supported questions
 
@@ -138,7 +145,5 @@ python -m unittest discover -s tests -t .
 The default suite uses synthetic inputs and simulated services. It skips
 isolated checks and can skip more when the sibling checkout is missing.
 Before deployment, use the [full rehearsal](docs/handoff.md#run-offline-checks)
-with the [required tools](docs/runtime.md). See the
-[verification notes](docs/handoff.md#workstation-verification) for what
-has been tested. Real Llama inference and GPU offload on Spider still
-need verification.
+with the [required tools](docs/local.md#environments). Real Llama inference
+and GPU offload on Spider still [need verification](PLAN.md#before-live-use).

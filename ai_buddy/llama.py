@@ -21,6 +21,10 @@ class QuestionError(LlamaError):
     """Rejected locally before writing to a worker. The session can continue."""
 
 
+class ReplyError(LlamaError):
+    """One unusable reply from a worker that is still running."""
+
+
 @dataclass(frozen=True)
 class Clarification:
     goal: str
@@ -300,7 +304,7 @@ def _confirmed(layers, requested):
 def _answer(raw, turn, gpu_layers):
     data = _object(raw)
     if (set(data) != {"turn", "offloaded", "answer"} or type(data["turn"]) is not int
-            or data["turn"] != turn or not isinstance(data["answer"], dict)):
+            or data["turn"] != turn or not isinstance(data["answer"], (dict, type(None)))):
         raise LlamaError(_INVALID)
     layers = data["offloaded"]
     if gpu_layers:
@@ -310,7 +314,16 @@ def _answer(raw, turn, gpu_layers):
             print(f"GPU offload verified. {layers[0]}/{layers[1]} layers on GPU.", file=sys.stderr)
     elif layers is not None:
         raise LlamaError(_INVALID)
+    if data["answer"] is None:
+        raise ReplyError(_INVALID)
     return json.dumps(data["answer"], ensure_ascii=False).encode("utf-8")
+
+
+def _suggestion(raw: bytes) -> Clarification:
+    try:
+        return _parse(raw)
+    except LlamaError:
+        raise ReplyError(_INVALID) from None
 
 
 def _invoke(record, model, runtime, threads, timeout, limit, gpu_layers):
@@ -329,7 +342,7 @@ def _question(question):
 def clarify(question: str, *, model: Path, runtime: Path, threads: int = 4,
             timeout: float = 120, gpu_layers: int = 0) -> Clarification:
     """Send only the question over stdin. Never run inference outside bubblewrap."""
-    return _parse(_invoke(_question(question), model, runtime, threads, timeout, 4096, gpu_layers))
+    return _suggestion(_invoke(_question(question), model, runtime, threads, timeout, 4096, gpu_layers))
 
 
 @contextmanager
@@ -348,7 +361,7 @@ def clarification_session(*, model: Path, runtime: Path, threads: int = 4,
             payload = _payload(record, 4096)
             turn += 1
             reply = _transfer(process, payload, timeout, session=True)
-            return _parse(_answer(reply, turn, gpu_layers))
+            return _suggestion(_answer(reply, turn, gpu_layers))
 
         yield ask
 
@@ -433,7 +446,12 @@ def _serve(threads, gpu_layers, session):
         if session and record.get("previous"):
             content = (f"Previous confirmed topic, only if relevant: {record['previous']}\n"
                        f"Current question: {content}")
-        answer = _infer(llm, content, role)
+        try:
+            answer = _infer(llm, content, role)
+        except LlamaError:
+            if not session:
+                raise
+            answer = None
         if isinstance(answer, Clarification):
             answer = asdict(answer)
         if session or gpu_layers:

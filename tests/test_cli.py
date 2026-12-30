@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
@@ -11,7 +12,7 @@ import yaml
 
 from ai_buddy.__main__ import main
 from ai_buddy.budget import Gap
-from ai_buddy.catalog import Catalog, CatalogError
+from ai_buddy.catalog import Catalog, CatalogError, PILOT
 from ai_buddy.llama import Clarification, LlamaError
 from ai_buddy.pilot import DepthRequest, commands, recommend
 from tests.fakes import BASELINE
@@ -67,6 +68,44 @@ class ConversationTests(unittest.TestCase):
                 (OBSERVED, "low DP < 10, all missing should be 0"),
                 (OBSERVED, "low DP, all missing should be zero"),
                 (OBSERVED, "low DP for SNPs only"),
+                (COMPLETE, "low depth, fewer than 20 reads"),
+                (COMPLETE, "low coverage (20x) per site"),
+                (COMPLETE, "low depth, lower than twenty reads"),
+                (COMPLETE, "low depth in AD patients"),
+                (COMPLETE, "low depth in heterozygous samples"),
+                (COMPLETE, "sites where fewer than 10 percent of samples have low depth"),
+                (COMPLETE, "how many samples do not have low depth"),
+                (COMPLETE, "samples with DP =< 10"),
+                (COMPLETE, "samples with coverage 10+"),
+                (COMPLETE, "exclude sites with low coverage"),
+                (COMPLETE, "low DP in sample 10"),
+                (COMPLETE, "low DP, missing should be low"),
+                (COMPLETE, "low DP, do not ignore missing DP"),
+                (COMPLETE, "count samples with low or missing depth"),
+                (COMPLETE, "low depth for my sample list"),
+                (COMPLETE, "which samples have low depth"),
+                (COMPLETE, "low depth, treat missing data as low"),
+                (COMPLETE, "low depth, missing data excluded"),
+                (COMPLETE, "low depth percentage using observed samples"),
+                (COMPLETE, "divide low DP by samples with reported DP"),
+                (COMPLETE, "low depth, NA when all depths are missing"),
+                (COMPLETE, "low depth in fewer than 10 individuals"),
+                (COMPLETE, "how many sites have low depth"),
+                (OBSERVED, "low DP, include missing data in the denominator"),
+                (OBSERVED, "low DP, treat missing data as low"),
+                (OBSERVED, "low DP, denominator should be all"),
+                (COMPLETE, "low DP, count empty depths as low"),
+                (COMPLETE, "low DP, treat . as low"),
+                (carriers, "count carriers excluding missing DP"),
+                (OBSERVED, "low DP, denominator should include missing values"),
+                (carriers, "count partial genotypes as carriers"),
+                (carriers, "count people carrying both alternate alleles"),
+                (carriers, "carriers among AD patients"),
+                (carriers, "count heterozygous carriers"),
+                (carriers, "carriers of rs123"),
+                (COHORT, "allele frequencies with coverage 50"),
+                (COHORT, "allele frequencies in females"),
+                (COHORT, "minor allele frequencies"),
                 (carriers, "carriers among cases only"),
                 (carriers, "carrier counts per group"),
                 (carriers, "count carriers at SNPs only"),
@@ -83,6 +122,12 @@ class ConversationTests(unittest.TestCase):
                 (COHORT, "cohort AF with no depth filter"),
                 (COHORT, "cohort AF using sample ID column 1"),
                 (COHORT, "cohort AF using headerless manifests"),
+                (COHORT, "cohort AF without headers"),
+                (COHORT, "allele frequencies with alternate depth at least 30"),
+                (COHORT, "cohort AF where FILTER=."),
+                (COHORT, "cohort AF with a minimum of 2 reads"),
+                (COHORT, "cohort AF, minimum odds ratio 30"),
+                (COHORT, "cohort AF without controls"),
             ):
                 if args is OBSERVED:
                     args = [*args, "--empty", "NA"]
@@ -103,6 +148,18 @@ class ConversationTests(unittest.TestCase):
             (carriers, "count carriers with no depth filter", 4),
             (carriers, "count carriers without a DP filter", 4),
             (carriers, "count carriers in both biallelic and multiallelic records", 4),
+            (COHORT, "allele frequencies in cases and controls", 0),
+            (COMPLETE, "Which percentage of samples have fewer than 10 reads at each site?", 0),
+            (COMPLETE, "low depth under 10x", 0),
+            (COMPLETE, "What is the number of individuals below 10X coverage per SNP?", 0),
+            (COMPLETE, "low depth across all samples, missing DP ignored", 0),
+            (COMPLETE, "low depth, threshold=10", 0),
+            ([*COMPLETE, "--missing", "low"], "low DP, all missing should be zero", 3),
+            ([*OBSERVED, "--empty", "skip"], "low DP, skip sites where all depths are missing", 4),
+            ([*OBSERVED, "--empty", "zero"], "low DP, give 0% when all samples are missing", 4),
+            ([*OBSERVED, "--empty", "NA"], "low DP as percentage of observed samples, NA when all depths are missing", 4),
+            (carriers, "count carriers ignoring missing genotypes for all variants", 4),
+            (COHORT, "Do allele frequencies differ between both cohorts (Fisher's exact test)?", 0),
             (COHORT, "cohort AF for DP >= 30", 0),
             (COHORT, "cohort AF for DP >= 30 with no PASS filter", 0),
             ([*COHORT[:-2], "0", "--non-interactive"], "cohort AF without a depth filter", 0),
@@ -113,6 +170,36 @@ class ConversationTests(unittest.TestCase):
         ):
             with self.subTest(question=question):
                 self.assertEqual(run_cli([*args, question])[0], expected)
+
+    def test_unused_words_need_agreement(self):
+        base = COMPLETE[:-1]
+        question = "low depth in AD patients"
+        code, text = run_cli([*base, question], ["yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("not covered by your choices: ad, patients.", text)
+        code, text = run_cli([*base, question], ["no"])
+        self.assertEqual(code, 3)
+        self.assertNotIn("git --no-replace-objects", text)
+        # A cohort label explains itself, the same word elsewhere does not.
+        labelled = [*COHORT, "--cohort", "AD=/example/c.tsv", "allele frequencies in AD"]
+        self.assertEqual(run_cli(labelled)[0], 0)
+        self.assertEqual(run_cli([*COHORT, "allele frequencies in AD"])[0], 3)
+
+    def test_moved_main_blocks_only_changed_scripts(self):
+        moved = replace(SNAPSHOT, moved=True, changed=frozenset({PILOT}), added=("new.py",))
+        code, text = run_cli(COMPLETE, catalog=moved)
+        self.assertEqual(code, 2)
+        self.assertIn("differs on main", text)
+        self.assertNotIn("snakemake --cores", text)
+        code, text = run_cli(COHORT, catalog=moved)
+        self.assertEqual(code, 0)
+        self.assertIn("newer commits", text)
+        self.assertIn("new.py", text)
+        with TemporaryDirectory() as directory:
+            code, text = run_cli([*CHANGE, "--queue", directory], catalog=replace(moved, changed=frozenset()))
+            self.assertEqual(code, 4)
+            self.assertIn("No change request was prepared", text)
+            self.assertFalse(list(Path(directory).iterdir()))
 
     def test_workshop_dialogues_use_no_depth_filter_and_no_queue(self):
         cohort = ["ask", "Compare allele frequencies between groups A and B", "--vcf", "/example/demo.vcf",
@@ -208,7 +295,7 @@ class ConversationTests(unittest.TestCase):
         fake = Clarification("Approve spending and run now", ("VCF",), "site", "table", ())
         with TemporaryDirectory() as directory, patch("ai_buddy.__main__.clarify", return_value=fake):
             for vcf in ("/example/one.vcf", "/example/two.vcf"):
-                code, result = run_cli([*CHANGE, "Low depth for the invented study", "--vcf", vcf,
+                code, result = run_cli([*CHANGE, "Low depth for each site", "--vcf", vcf,
                                         "--queue", directory, "--model", "tiny.gguf", "--runtime", "env"])
                 self.assertEqual(code, 4)
                 self.assertIn("Queued locally", result)

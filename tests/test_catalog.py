@@ -54,6 +54,25 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(CatalogError, "Stale"):
             load_catalog(self.repo, self.path)
 
+    def test_newer_main_flags_only_affected_scripts(self):
+        def commit(name):
+            (self.repo / name).write_text("# edited\n")
+            self.git("add", name)
+            self.git("commit", "-m", "synthetic edit")
+            return load_catalog(self.repo, self.path, allow_moved=True)
+
+        self.assertFalse(load_catalog(self.repo, self.path, allow_moved=True).moved)
+        catalog = commit("README.md")
+        self.assertEqual((catalog.revision, catalog.moved), (self.data["revision"], True))
+        self.assertEqual((catalog.changed, catalog.added), (frozenset(), ()))
+        self.assertEqual(commit("new.py").added, ("new.py",))
+        self.assertEqual(commit(COHORT).changed, {COHORT})
+        changed = commit(ENV_FILE).changed
+        self.assertIn(PILOT, changed)
+        self.assertIn("Extract_SNPs.smk", changed)
+        with self.assertRaisesRegex(CatalogError, "Stale"):
+            load_catalog(self.repo, self.path)
+
     def test_moved_main(self):
         load_catalog(self.repo, self.path)
         self.git("commit", "--allow-empty", "-m", "changed")

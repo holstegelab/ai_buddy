@@ -10,11 +10,12 @@ from time import perf_counter
 from .budget import Gap
 from . import carriers
 from .carriers import CarrierRequest
-from .catalog import CATALOG, Catalog, CatalogError, DEFAULT_REPO, load_catalog
-from .llama import LlamaError, QuestionError, clarification_session, clarify
+from .catalog import CARRIER, CATALOG, COHORT, Catalog, CatalogError, DEFAULT_REPO, PILOT, ScriptChanged, load_catalog
+from .llama import LlamaError, QuestionError, ReplyError, clarification_session, clarify
 from .pilot import DepthRequest, recommend, recommend_cohort
 from .queue import enqueue
-from .scope import carrier_conflict, cohort_conflict, depth_conflict
+from .scope import (carrier_conflict, cohort_conflict, depth_conflict, unused_carriers, unused_cohort,
+                    unused_depth)
 
 
 SCOPES = {
@@ -24,6 +25,7 @@ SCOPES = {
     "cohort-af": ("Filtered VCF and cohort manifests, one TSV row per single-character REF/ALT pair "
                   "with cohort allele frequencies, missingness, pairwise odds ratios and Fisher p-values"),
 }
+SCRIPTS = {"carriers": CARRIER, "low-depth": PILOT, "cohort-af": COHORT}
 DEPTH_CHOICES = {
     "threshold": "Below how many reads is DP low? Use a strict integer cutoff.",
     "missing": "For the count, ignore missing DP or count it as low? [ignore/low]",
@@ -98,7 +100,8 @@ def _list(catalog: Catalog, search: str = ""):
     found = False
     fields = ("support", "interface", "environment", "assumptions", "output", "side_effects", "example", "synthetic")
     for name, entry in catalog.scripts.items():
-        text = "\n  ".join([name, *(entry[field] for field in fields if field in entry)])
+        note = ["Changed on main since this review. Check it before use."] if name in catalog.changed else []
+        text = "\n  ".join([name, *note, *(entry[field] for field in fields if field in entry)])
         if search.casefold() in text.casefold():
             print(text)
             found = True
@@ -144,12 +147,24 @@ def _candidate(question: str) -> str | None:
 
 
 def _clarify(task: str, calculation: str = "") -> int:
-    print("Please clarify the conflicting conditions before continuing.")
+    print("Please clarify the question before continuing.")
     print(SCOPES[task] + ".")
     if calculation:
         print(calculation)
     print("No command or change request was prepared.")
     return 3
+
+
+def _covered(args, words: list[str], calculation: str = "") -> bool:
+    """Never drop part of a question silently. A batch command stops, a person can agree."""
+    if not words:
+        return True
+    print("These parts of your question are not covered by your choices: " + ", ".join(words) + ".")
+    if args.non_interactive:
+        print("Change the options, or leave out the question text to use only the options.")
+        return False
+    print(calculation or SCOPES[args.task] + ".")
+    return input("Continue without them? [yes/no] ").strip().lower() in ("yes", "y")
 
 
 def _depth(args, catalog: Catalog) -> int:
@@ -162,11 +177,13 @@ def _depth(args, catalog: Catalog) -> int:
         prompt = "If no depths are reported, mark the percentage NA, skip the row or report zero? [NA/skip/zero]"
         if not _answers(args, {"empty": prompt}):
             return 3
-    if depth_conflict(args.question or "", request, args.empty):
-        all_missing = args.empty or ("0.00%" if request.missing == "ignore" else "100.00%")
-        return _clarify("low-depth", f"Selected FORMAT/DP < {request.threshold} reads. Missing DP in count = "
-                        f"{request.missing}. Denominator = {request.denominator}. "
-                        f"All depths missing = {all_missing}.")
+    all_missing = args.empty or ("0.00%" if request.missing == "ignore" else "100.00%")
+    calculation = (f"Selected FORMAT/DP < {request.threshold} reads. Missing DP in count = {request.missing}. "
+                   f"Denominator = {request.denominator}. All depths missing = {all_missing}.")
+    question = args.question or ""
+    if (depth_conflict(question, request)
+            or not _covered(args, unused_depth(question, request, args.empty), calculation)):
+        return _clarify("low-depth", calculation)
     message, match = recommend(catalog, request, args.vcf, empty=args.empty)
     print(message)
     if match:
@@ -175,11 +192,16 @@ def _depth(args, catalog: Catalog) -> int:
         if request != DepthRequest(10, "ignore", "observed") or args.empty != "NA":
             print("This policy needs a separate manual check. No change request was prepared.")
             return 4
-        _queue(args, Gap.confirm(catalog, request, empty=args.empty))
+        _queue(args, catalog, request, args.empty)
     return 4
 
 
-def _queue(args, gap: Gap):
+def _queue(args, catalog: Catalog, request, empty=None):
+    if catalog.moved:
+        print("SNPs_buddy main differs from the reviewed revision. Align them before requesting a change. "
+              "No change request was prepared.")
+        return
+    gap = Gap.confirm(catalog, request, empty=empty)
     if args.queue is not None:
         enqueue(args.queue, gap)
         print(f"Queued locally under {gap.key}. Saved on this machine. Dispatcher intake is unconfirmed. "
@@ -199,6 +221,8 @@ def _carriers(args, catalog: Catalog) -> int:
     print(carriers.EXAMPLE)
     if not _answers(args, CARRIER_CHOICES):
         return 3
+    if not _covered(args, unused_carriers(args.question or "")):
+        return _clarify("carriers")
     request = CarrierRequest(args.ploidy, args.missing_gt)
     differences = request.differences(catalog)
     if not differences:
@@ -208,7 +232,7 @@ def _carriers(args, catalog: Catalog) -> int:
     print(f"Checked reviewed main at {catalog.revision}. {differences[0]}")
     print("Cohort allele frequencies are a different measure. No paid call made.")
     if args.request_change:
-        _queue(args, Gap.confirm(catalog, request))
+        _queue(args, catalog, request)
     return 4
 
 
@@ -241,9 +265,13 @@ def _llama_options(args):
 
 def _lookup(args) -> Catalog:
     start = perf_counter()
-    catalog = load_catalog(args.repo, args.catalog)
+    catalog = load_catalog(args.repo, args.catalog, allow_moved=True)
     if args.timings:
         print(f"Catalog lookup took {perf_counter() - start:.3f} s.", file=sys.stderr)
+    if catalog.moved:
+        print("SNPs_buddy main differs from the reviewed revision. Pull it, or review newer commits. Unchanged scripts stay available.")
+        if catalog.added:
+            print("Not reviewed yet — " + ", ".join(catalog.added))
     return catalog
 
 
@@ -268,21 +296,27 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
         return 3
     if args.model:
         start = perf_counter()
-        if session_ask is None:
-            reply = clarify(question, **_llama_options(args))
-        else:
-            hint = SCOPES.get(previous) if candidate is None or candidate == previous else None
-            reply = session_ask(question, previous=hint)
+        reply = None
+        try:
+            if session_ask is None:
+                reply = clarify(question, **_llama_options(args))
+            else:
+                hint = SCOPES.get(previous) if candidate is None or candidate == previous else None
+                reply = session_ask(question, previous=hint)
+        except ReplyError:
+            # Suggestions are optional, so one bad reply costs neither the answer nor the loaded model.
+            print("Local Llama gave an unusable reply. Continuing with the questionnaire.")
         if args.timings:
             print(f"Llama reply took {perf_counter() - start:.3f} s.", file=sys.stderr)
-        print("Local Llama suggestions for review only. Check them against your question.")
-        for label, field in (("Goal", reply.goal), ("Input", ", ".join(reply.inputs)),
-                             ("Unit", reply.unit), ("Output", reply.output)):
-            print(f"  {label} — {field}")
-        for item in reply.questions:
-            print(f"  Unresolved — {item}")
-        # A suggestion can prompt a scope question but cannot confirm the task.
-        candidate = candidate or _candidate(reply.goal)
+        if reply is not None:
+            print("Local Llama suggestions for review only. Check them against your question.")
+            for label, field in (("Goal", reply.goal), ("Input", ", ".join(reply.inputs)),
+                                 ("Unit", reply.unit), ("Output", reply.output)):
+                print(f"  {label} — {field}")
+            for item in reply.questions:
+                print(f"  Unresolved — {item}")
+            # A suggestion can prompt a scope question but cannot confirm the task.
+            candidate = candidate or _candidate(reply.goal)
     else:
         print("Local questionnaire. No model used.")
     task = args.task or candidate
@@ -301,6 +335,9 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
             _list(catalog)
             return 3
         args.task = task
+    if SCRIPTS[task] in (*catalog.changed, *catalog.added):
+        raise ScriptChanged(f"{SCRIPTS[task]} or its environment differs on main from the reviewed version. "
+                            "Check it and update the catalog first.")
     if task == "carriers":
         if args.empty is not None or any(getattr(args, key) is not None
                                          for key in (*DEPTH_CHOICES, *COHORT_CHOICES) if key != "vcf"):
@@ -318,13 +355,17 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
         return 3
     if args.header not in ("yes", "no"):
         raise ValueError("Choose yes or no for the manifest header.")
-    if cohort_conflict(args.question or "", args.min_dp, args.sample_column, args.header == "yes"):
-        depth = f"FORMAT/DP >= {args.min_dp} reads" if args.min_dp else "no depth filter"
-        return _clarify("cohort-af", f"Complete GT calls, {depth}, no FILTER check. "
-                        f"Sample column {args.sample_column}, header = {args.header}. "
-                        "AF divides ALT copies by called alleles. Missingness uses matched samples.")
+    header, question = args.header == "yes", args.question or ""
+    labels = [item.partition("=")[0] for item in args.cohort]
+    calculation = (f"Complete GT calls, {f'FORMAT/DP >= {args.min_dp} reads' if args.min_dp else 'no depth filter'}, "
+                   f"no FILTER check. Sample column {args.sample_column}, header = {args.header}. "
+                   "AF divides ALT copies by called alleles. Missingness uses matched samples.")
+    settings = args.min_dp, args.sample_column, header
+    if (cohort_conflict(question, *settings)
+            or not _covered(args, unused_cohort(question, *settings, labels), calculation)):
+        return _clarify("cohort-af", calculation)
     print(recommend_cohort(catalog, args.vcf, args.cohort, sample_column=args.sample_column,
-                           has_header=args.header == "yes", min_dp=args.min_dp))
+                           has_header=header, min_dp=args.min_dp))
     return 0
 
 
@@ -352,7 +393,7 @@ def _session(args) -> int:
                         previous = turn.task
             except EOFError:
                 return 0
-            except (QuestionError, ValueError) as exc:
+            except (ScriptChanged, QuestionError, ValueError) as exc:
                 print(str(exc), file=sys.stderr)
             question = None
 

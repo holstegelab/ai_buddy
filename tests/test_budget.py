@@ -224,7 +224,7 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(self.reserve(gap(11), "0.11").status, "monthly_limit")
         self.assertEqual(self.ledger.preflight(gap(12)).status, "monthly_limit")
 
-    def test_monthly_limit_applies_to_legacy_rows_and_approvals(self):
+    def test_monthly_limit_applies_to_stored_allowances_and_approvals(self):
         self.month("100", other="95")
         self.assertEqual(self.reserve(gap(), "5.01").status, "approval_required")
         self.ledger.record_approval(gap().key, D("10"))
@@ -273,6 +273,13 @@ class BudgetTests(unittest.TestCase):
             self.ledger.finish(call.call_id, outcome="received", input_tokens=5, output_tokens=7, **extra)
             self.assertEqual(self.ledger.preflight(task, call.call_id).status, "held")
 
+    def test_charges_without_a_recorded_request_block_the_ledger(self):
+        self.reserve(gap(), "4")
+        with self.ledger._connect() as db:
+            db.execute("DELETE FROM bindings")
+        with self.assertRaisesRegex(ValueError, "without a recorded request"):
+            Ledger(self.path)
+
     def test_queue_is_private_canonical_and_idempotent(self):
         directory = self.path.parent
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -287,30 +294,3 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             enqueue(directory, gap())
         self.assertEqual(files[0].read_text(), "untrusted")
-
-    def test_existing_unbound_charge_cannot_be_bypassed_on_rebase(self):
-        old = gap()
-        charge = self.reserve(old, "4")
-        with self.ledger._connect() as db:
-            db.execute("DELETE FROM bindings")
-        new = Gap("f" * 40, old.request, old.empty)
-        self.assertEqual(self.reserve(new, "4").status, "migration_required")
-        self.assertEqual(self.ledger.identify(old), old.key)
-        self.assertEqual(self.reserve(new, "4").status, "held")
-        self.ledger.finish(charge.call_id, outcome="invalid", cost=D("4"))
-        projection = self.reserve(new, "2", charge.call_id)
-        self.assertEqual(projection.status, "approval_required")
-        self.assertEqual(projection.request_id, old.key)
-
-    def test_register_all_prior_charges_before_new_spending(self):
-        for task in (gap(7), gap(8)):
-            call = self.reserve(task, "2")
-            self.ledger.finish(call.call_id, outcome="invalid", cost=D("1"))
-        with self.ledger._connect() as db:
-            db.execute("DELETE FROM bindings")
-        first = self.ledger.identify(gap(7))
-        self.assertEqual(self.ledger.preflight(gap(7), 1).status, "migration_required")
-        self.assertEqual(self.reserve(gap(7), "1", 1).status, "migration_required")
-        self.ledger.identify(gap(8))
-        self.assertEqual(self.ledger.preflight(gap(7), 1).request_id, first)
-        self.assertEqual(self.ledger.preflight(gap(7), 1).status, "estimate")
