@@ -18,7 +18,7 @@ this to tsv us variant variants vcf want we what where which whole with within w
 _WORDS = {
     "low-depth": """
         below calls check coverage covered cut cutoff denominator depth depths divide divided
-        dividing dp empty fall fewer format fraction gives had has individuals less loci locus low lower
+        dividing dp fall fewer format fraction gives had has individuals less loci locus low lower
         numerator percent percentage percentages poorly proportion read reads return sequencing
         should strictly than threshold treat treating under use using value values when""",
     "carriers": """
@@ -52,7 +52,8 @@ def _depth_phrases(request: DepthRequest, empty: str | None) -> list[str]:
     # What to report when every depth is missing. Name the row before single missing values.
     result = empty or ("zero" if request.missing == "ignore" else "low")
     word = {"zero": r"(?:zero|0(?:\.00)?%?)", "NA": r"na\b", "low": r"(?:low|100%?)"}.get(result)
-    when = rf"(?: (?:when|if|where) (?:{whole} (?:is|are|have) (?:missing|reported)|all missing))"
+    when = (rf"(?: (?:when|if|where) (?:{whole} (?:is|are|have) (?:missing|reported)|all missing)"
+            r"| for (?:the )?empty (?:rows?|sites?|records?))")
     if result == "skip":
         phrases.append(rf"\bskip(?:ping)? (?:the )?(?:empty )?(?:rows?|sites?|records?){when}?")
     else:
@@ -63,7 +64,7 @@ def _depth_phrases(request: DepthRequest, empty: str | None) -> list[str]:
                     rf"\bignor(?:e|ing) {alone}",
                     rf"{missing} (?:is |are )?ignored\b(?! (?:from|in) )"]
     else:
-        phrases.append(rf"\b(?:(?:treat|count|mark)(?:ing)? )?(?:all )?{missing}{equals}(?:low|zero|0)\b")
+        phrases.append(rf"(?:\b(?:treat|count|mark)(?:ing)? (?:all )?|(?<!all )){missing}{equals}(?:low|zero|0)\b")
     if request.denominator == "all":
         phrases += [rf"\binclud(?:e|ing) {missing} in (?:the |my )?denominator\b", r"\ball (?:the |my )?samples\b",
                     r"\bdenominator ?(?:of|is|=|should be)? ?all\b"]
@@ -135,20 +136,22 @@ def unused_cohort(question: str, min_dp: int, sample_column: int, header: bool, 
 
 
 def _tokens(text: str) -> list[str]:
-    return re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", text)
+    # A lone dot is how VCF writes a missing value.
+    return re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+|(?<=\s)\.(?=\s\w)", text)
 
 
 def depth_conflict(question: str, request: DepthRequest) -> bool:
     text = _clean(question)
     other = (r"\bdenominator (?:\w+ ){0,2}(?:observed|reported)\b|\bsamples (?:with|that have) (?:a )?(?:dp|depth)\b"
              r"(?! ?(?:of|below|under|less|lower|fewer|<|=))" if request.denominator == "all" else
-             r"\ball (?:the |my )?samples\b|\bdenominator ?(?:of|is|=|should be)? ?all\b|\bdivid\w* by all\b"
+             r"\ball (?:the |my )?samples\b(?! (?:are|have) missing)|\bdenominator ?(?:of|is|=|should be)? ?all\b|\bdivid\w* by all\b"
              r"|\bdivid\w* by (?:the )?(?:total )?(?:number of )?samples\b(?! (?:with|that have))")
     return bool(
         re.search(_SITE_DP, text) or re.search(other, text)
         or re.search(r"\b(?:show|report|list)(?: the)? (?:dp|depths?)\b|\bhow many reads\b"
                      r"|\b(?:per|each|every)[ -](?:sample|individual|person)\b"
                      r"|\b(?:which|list|show|identify)(?: the)? samples\b|\bsites where\b"
+                     r"(?! (?:all|no) (?:the )?(?:dp|depths?|samples?) (?:is|are|have) (?:missing|reported))"
                      r"|\b(?:how many|number of|count) (?:sites|variants|records|positions|loci)\b"
                      r"|\b(?:percent(?:ages?)?|proportion|fraction) of (?:sites|variants|records|positions)\b"
                      r"|\b(?:percent(?:ages?)?|proportion|fraction) (?:below|under|less than|<)", text)

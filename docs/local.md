@@ -306,7 +306,8 @@ resolve inside `bin/` and `lib/` must be a real directory.
   for partial offload, for example `--gpu-layers 12`. The worker checks
   the requested count up to the number of available layers. CPU mode uses 0.
 
-Questions can have up to 4,000 characters and 4,096 bytes, including the topic hint. The worker reads only the runtime
+Questions can have up to 4,000 characters. The question and topic hint together must fit in
+4,096 bytes as one JSON record. The worker reads only the runtime
 and weights. It has no network and no access to lab data. If isolation fails,
 it stops.
 
