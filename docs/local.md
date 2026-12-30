@@ -432,19 +432,34 @@ response at the prompt. A normal `/quit` returns 0.
 2. In one Bash shell, start from a writable directory. The printed setup
    creates a fresh directory, exports the workflow and environment from
    the exact Git revision, and links the VCF under a safe local name.
-   The workflow inserts paths unquoted internally, so it only receives
-   that simple name. A stem with unsafe characters becomes `input`.
+   The workflow uses the name before the first dot. Keep runs separate
+   because `demo.vcf` and `demo.filtered.vcf` both produce
+   `demo.low_dp_counts.tsv`. The workflow inserts paths unquoted, so a
+   stem with unsafe characters becomes `input`.
    Without `--vcf`, paste the absolute path as plain text at the Bash
    prompt. The link is then named `demo.vcf`.
 3. Use the printed environment setup and run the targeted Snakemake
    **dry run**. Inspect the input, rule and expected output. Stop on any
    error. The subsequent full run scans the entire VCF, which may take
-   considerable time on large files.
+   considerable time on large files. Avoid region mode. It forces
+   compression and indexing beside the input and reuses a temporary filename.
 4. Compare the first rows with the printed `bcftools query` check. Count
-   reported depths below 10. For the default `all` mode, divide by the
+   reported depths below 10. A missing genotype with `FORMAT/DP` of 0
+   still counts as low. For the default `all` mode, divide by the
    number of sample columns. For a verified `observed` revision, divide
    by the number of reported depths and expect `NA` when none are
    reported. Multiply a defined fraction by 100 and check two decimals.
+
+For synthetic sample depths `8, 10, .`, expect this row in
+`demo.low_dp_counts.tsv` with the default `all` denominator.
+
+```text
+chr1	101	1	33.33%
+```
+
+The headerless columns give the contig, 1-based position, low-depth
+sample count and percentage. Each VCF record has its own row, even
+when two records share a position.
 
 ## Offline checks
 

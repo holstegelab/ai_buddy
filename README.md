@@ -1,87 +1,74 @@
 # ai_buddy
 
-Ask a question about a genetic analysis and check whether a reviewed
-[SNPs_buddy](https://github.com/holstegelab/SNPs_buddy) script answers it.
-**You run the analysis.** The assistant prepares commands for you to inspect.
-It never submits jobs or runs a workflow on your files.
+**Turn a question about a VCF into a command you can check and run.**
+ai_buddy helps you choose a reviewed [SNPs_buddy](https://github.com/holstegelab/SNPs_buddy)
+script, clarify the biological assumptions and check the expected output
+against a small example.
 
-The [original pilot catalog](tests/fixtures/pilot.yaml) prepares commands
-for **per-record low depth** and **cohort allele frequencies**.
-Three other scripts are listed for manual
-inspection. You can also save a local request for a different depth
-denominator or a new **carrier count** script. The `ask` command makes
-no paid calls. The examples below use that revision. If your installed
-catalog already includes a requested change, expect the reviewed
-command and exit code 0 instead of a preview.
+The command-line assistant works locally. It shows the script revision,
+environment and commands. **You run the analysis.** The assistant never
+opens your VCF or submits a job.
 
-## Start locally
+[Quick start](#quick-start) · [Supported questions](#supported-questions) · [CPU and GPU sessions](#optional-local-llama) · [Local guide](docs/local.md)
 
-On Spider, choose [one CPU or GPU allocation](docs/local.md#2-optional-local-llama)
-and keep Llama loaded for follow-up questions with `--session`.
-Use `/quit` and then `exit` to release it. Size the analysis job
-separately. The questionnaire below works without model weights.
-For the [Spider workshop](docs/local.md#spider-workshop), check the
-expected exit codes before presenting.
+## Quick start
 
-From the `ai_buddy` directory, with a local `SNPs_buddy` Git checkout
-beside it, run the following in a conda shell.
+Try the built-in questionnaire without a dataset, model weights, a GPU
+or an API key. Start in the root of this repository, beside
+[environment.yml](environment.yml). Create the conda environment once.
 
 ```bash
 conda env create -f environment.yml
 conda activate ai_buddy
-python -m ai_buddy catalog
 ```
 
-Create the environment only once. If your checkout is elsewhere, add
-`--repo "/path/to/SNPs_buddy"` with the actual directory to each
-`catalog` or `ask` command. A stale or missing catalog stops lookup.
-
-The assistant needs Python 3.10+, PyYAML 6+ and Git 2.30+. The separate
-workflow environment is for running the suggested analysis. See the
-[local setup and checks](docs/local.md) for details and offline tests.
-
-## Ask a question
+The catalog reads Git objects from `../SNPs_buddy`. If you need a copy,
+clone the scripts into that sibling directory.
 
 ```bash
+git clone --branch main https://github.com/holstegelab/SNPs_buddy.git ../SNPs_buddy
+```
+
+If you already have the scripts elsewhere, add `--repo "/path/to/SNPs_buddy"`
+to each `catalog` or `ask` command. Use a Git checkout with its history.
+
+```bash
+python -m ai_buddy catalog --search low_dp
 python -m ai_buddy ask "What percentage of samples have low depth at each site?"
 ```
 
-By default a local questionnaire asks you to confirm the scope, cutoff,
-missing-depth rule and denominator. For the reviewed workflow below,
-answer `yes`, `10`, `ignore` and `all`. These choices mean one row per
-record in a whole multi-sample VCF, with no sample subsets or additional
-filters. To save those choices in a command, use
+Answer `yes`, `10`, `ignore` and `all` at the prompts. You can repeat the
+same question without prompts.
 
 ```bash
 python -m ai_buddy ask --task low-depth --threshold 10 \
   --missing ignore --denominator all --non-interactive
 ```
 
-Add `--vcf '/path/to/demo.vcf'` with your own quoted absolute path for
-copyable commands. If omitted, the printed Bash setup asks for a path
-when you run it. Paste the absolute path without quotes at that prompt.
-The assistant does not open the VCF. Inspect the printed commands and
-try the separate Snakemake dry run before deciding whether to scan the file.
-If the assistant detects a conflict with the selected calculation,
-it asks for clarification and returns exit code 3 without preparing a
-command or saving a request. Always check the
-[scope and options](docs/local.md#3-match-the-question) yourself.
+> [!NOTE]
+> Lookup stops if local `main` or the locally recorded `origin/main` differs
+> from the [reviewed revision](ai_buddy/catalog.yaml). Even a new clone
+> can be ahead. Follow the [snapshot checks](docs/local.md#1-check-the-reviewed-snapshot)
+> before using a different revision.
 
-## What counts as low depth?
+## Why the denominator matters
 
-Suppose one record in `demo.vcf` has sample depths (`FORMAT/DP`) of
-`8`, `10` and `.`. At a strict threshold of **less than 10 reads**, only
-the first sample counts as low. The missing value changes the answer
-depending on which samples you include in the denominator.
+Suppose one VCF record has sample depths (`FORMAT/DP`) of `8`, `10` and
+`.` (missing). Only 8 is **strictly below 10 reads**. The denominator
+changes the predicted percentage.
 
-| Samples in denominator | Calculation | Expected percentage |
-|---|---:|---:|
-| All samples, including those without a depth | 1 / 3 | 33.33% |
-| Only samples with a reported depth | 1 / 2 | 50.00% |
+| Samples included | Calculation | Expected result | Bundled pilot |
+| --- | ---: | ---: | --- |
+| All samples | 1 / 3 | **33.33%** | Reviewed command |
+| Samples with reported depth | 1 / 2 | **50.00%** | Change preview |
 
-For the second definition, decide what to report when all depths are
-missing. Use `--empty NA` to keep the record and mark the percentage as
-undefined. Preview the proposed change locally with
+The first example prints a separate Snakemake dry run and a full command
+for [low_dp_counts.smk](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/low_dp_counts.smk).
+Inspect the dry run before scanning a whole VCF. See the
+[expected TSV and checks](docs/local.md#check-the-displayed-low-depth-commands).
+
+To preview the second calculation, choose what happens when every depth
+is missing. Here `NA` keeps the record and marks the percentage undefined.
 
 ```bash
 python -m ai_buddy ask --task low-depth --threshold 10 \
@@ -89,113 +76,69 @@ python -m ai_buddy ask --task low-depth --threshold 10 \
   --request-change --non-interactive
 ```
 
-Expect 50.00% for the invented site, a specification without file paths
-and exit code 4. The reviewed workflow cannot produce that percentage
-under these assumptions. See [saving a request locally](docs/local.md#save-a-change-request)
-before using the optional queue.
+An [exit code](docs/local.md#exit-codes) of **4** is expected for this
+preview. Exit code **3** means the assistant needs clarification.
 
-The [inspected workflow](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/low_dp_counts.smk)
-answers the first question. It checks depth regardless of genotype or
-quality flags. A missing genotype with depth 0 counts as low, while a
-record with all depths missing gives 0.00% for this definition. It writes
-one row per VCF record, so records at the same position can produce
-separate rows.
+## Supported questions
 
-For the invented site at `chr1`, position `101`, expect this line in
-`demo.low_dp_counts.tsv` in the working directory.
+| Question | What the bundled catalog offers |
+| --- | --- |
+| [How many samples have low depth?](docs/local.md#low-depth) | A count and percentage per VCF record across all samples. |
+| [How do allele frequencies differ between cohorts?](docs/local.md#cohort-allele-frequencies) | A command for a filtered VCF and sample lists. The table includes allele frequencies, missingness and pairwise comparisons. |
+| [How many samples carry each alternate allele?](docs/local.md#carrier-counts) | A local preview for a new script. A diploid `1/1` genotype contributes two allele copies but one carrier. |
 
-```text
-chr1	101	1	33.33%
-```
+Run `python -m ai_buddy catalog` to see all five scripts, including three
+that require manual inspection.
 
-The four tab-separated columns have no header. They give the contig,
-1-based VCF position, number of low-depth samples and percentage of all
-samples. This example predicts a result for the three synthetic depths.
+> [!WARNING]
+> The reviewed cohort script ignores the VCF `FILTER` column. It can
+> miscount invalid allele indices and overstate very small Fisher p-values.
+> [Check these cases independently](docs/local.md#cohort-allele-frequencies).
 
-Use a fresh directory for each whole-file run. The workflow takes the
-part of the file name before the first dot, so `demo.vcf` and
-`demo.filtered.vcf` can produce the same output name. Avoid region mode
-on original files. It forces compression beside the input and uses a
-fixed temporary file name.
+## Optional local Llama
 
-## Compare allele frequencies across cohorts
+Llama can restate your question and flag missing details. You confirm
+the choices that determine the command. Follow the [CPU setup](docs/local.md#cpu-session)
+or [GPU setup](docs/local.md#gpu-session) for Linux, bubblewrap, a compatible
+runtime and local GGUF weights. Weights are separate from this repository.
 
-Replace the example paths with absolute paths on the machine where you
-will run the analysis. This example uses a filtered VCF and two tab-separated
-sample lists with headers and sample IDs in column 2.
+After setup, choose one session. On Spider, one compute allocation covers
+follow-up questions until it ends.
 
 ```bash
-python -m ai_buddy ask --task cohort-af --vcf '/example/demo.vcf' \
-  --cohort 'Cases=/example/a.tsv' --cohort 'Controls=/example/b.tsv' \
-  --sample-column 2 --header yes --min-dp 30 --non-interactive
+# CPU, Llama 3.2 3B
+python -m ai_buddy ask --llama cpu --session --timings --threads 8 --timeout 300
+
+# GPU, Llama 3.1 8B
+python -m ai_buddy ask --llama gpu --session --timings --threads 4 --gpu-layers -1 --timeout 300
 ```
 
-The [reviewed script](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/cohort_af_pvalues.py)
-writes `cohort_af.tsv` in a fresh directory when you run the displayed
-command. For genotypes `0/1` and `1/1` passing the depth filter plus one
-missing call, expect allele frequency 3/4 = 0.75 and 33.33% missingness.
-**Check the input genotypes and review very small Fisher p-values
-independently.** The pinned script can miscount out-of-range allele
-indices and overstate very small p-values. See [cohort checks and
-limitations](docs/local.md#cohort-allele-frequencies) before comparing groups.
+Match `--threads` to your allocated CPUs. The first question loads the
+model. Use `/new` to clear the topic while keeping the model loaded and
+`/quit` to close it. See [model and runtime overrides](docs/local.md#change-the-model-or-runtime).
 
-## Request counts of carriers per alternate allele
+## Privacy and review
 
-Suppose a site has two alternate alleles and the sample genotypes
-are `0/1`, `1/1`, `1/2` and `./.`. **Three samples carry allele 1**
-and **one carries allele 2**. The homozygote contributes one carrier
-despite having two copies. The sample with `1/2` counts once for each
-allele. The missing call is excluded. Each sample column counts
-separately, so use one sample per person to count people.
+Keep identifiers and private paths out of questions and GitHub issues.
+Use invented examples when reporting a problem. The `ask` command makes
+no paid calls. `--request-change` previews a specification and
+[`--queue`](docs/local.md#save-a-change-request) saves it privately.
+Saving a request does not send it to a service.
 
-```bash
-python -m ai_buddy ask --task carriers --ploidy diploid \
-  --missing-gt exclude --request-change --non-interactive
-```
+A separate [operator workflow](docs/handoff.md) can send an approved,
+sanitized coding request to Claude. Proposed scripts undergo isolated
+checks and [human review](docs/publication.md) before merging.
 
-This previews a local request for a new script and returns exit code 4.
-The pinned catalog has no exact match. Check the
-[input rules and expected table](docs/local.md#carrier-counts) before
-saving the request.
-
-## After saving a request
-
-Saving with `--queue` writes a private file on your machine. Use
-[persistent storage and confirm dispatcher intake](docs/local.md#save-a-change-request)
-before leaving Spider. Job scratch disappears when the allocation ends.
-Keep the JSON file and full match key until the dispatcher confirms
-receipt. The key alone cannot retrieve your file.
-
-If a checked branch becomes available, use the
-[provisional release instructions](docs/publication.md) for its exact
-commit. A bioinformatician reviews the code and documentation before
-merging. If the coordinator sends a replacement commit, check which
-earlier results may need repeating.
-
-## Rehearse the handoff offline
-
-From the project root with `ai_buddy` active, run
+## Offline tests
 
 ```bash
 python -m unittest discover -s tests -t .
 ```
 
-The default suite uses invented inputs and fake services. It skips
-the sandbox checks and can skip more if the sibling checkout is missing.
-Before rollout, run the [full rehearsal](docs/handoff.md#run-offline-checks)
-on Linux. No skipped tests are allowed. Check the [required tool
-versions](docs/runtime.md) and replace the example path with the
-dedicated analysis environment.
-
-```bash
-AI_BUDDY_SANDBOX_TEST=1 AI_BUDDY_TEST_RUNTIME="/example/envs/snp_buddies_env" \
-  python -m tests.check_rollout
-```
-
-The [workstation rehearsal](docs/handoff.md#workstation-verification)
-uses synthetic data and fake services. It needs no API key or reviewer
-account. The human merge is simulated in a disposable repository.
-For deployment, see the
-[status of the 11 review findings](docs/handoff.md#status-of-review-findings),
-[operator checklist](docs/handoff.md#10-check-the-handoff-before-rollout),
-[approved plan](PLAN.md) and [data handling and review rules](AGENTS.md).
+The default suite uses synthetic inputs and simulated services. It skips
+isolated checks and can skip more when the sibling checkout is missing.
+Before deployment, use the [full rehearsal](docs/handoff.md#run-offline-checks)
+with the [required tools](docs/runtime.md). See the
+[verification notes](docs/handoff.md#workstation-verification) for what
+has been tested. Real Llama inference and GPU offload on Spider still
+need verification.
