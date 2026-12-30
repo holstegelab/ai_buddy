@@ -58,8 +58,8 @@ percentage depends on what you do with the missing one.
 | All samples (`--denominator all`) | 1 / 3 | 33.33% |
 | Only samples with a reported depth (`observed`) | 1 / 2 | 50.00% |
 
-The reviewed script gives the first answer. For the second, add
-`--empty NA --request-change` to preview a request for the missing option.
+The reviewed script gives the first answer. For the second, use
+`--denominator observed --empty NA --request-change` to preview a request for the missing option.
 
 ## Learn more
 

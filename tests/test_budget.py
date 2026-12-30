@@ -273,6 +273,13 @@ class BudgetTests(unittest.TestCase):
             self.ledger.finish(call.call_id, outcome="received", input_tokens=5, output_tokens=7, **extra)
             self.assertEqual(self.ledger.preflight(task, call.call_id).status, "held")
 
+    def test_charges_without_a_recorded_request_block_the_ledger(self):
+        self.reserve(gap(), "4")
+        with self.ledger._connect() as db:
+            db.execute("DELETE FROM bindings")
+        with self.assertRaisesRegex(ValueError, "without a recorded request"):
+            Ledger(self.path)
+
     def test_queue_is_private_canonical_and_idempotent(self):
         directory = self.path.parent
         with ThreadPoolExecutor(max_workers=4) as pool:

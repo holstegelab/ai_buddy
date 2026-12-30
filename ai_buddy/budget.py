@@ -181,6 +181,9 @@ class Ledger:
             raise ValueError("Use a private local ledger directory with permissions 0700.")
         with self._connect() as db:
             db.executescript(_SCHEMA)
+            if db.execute("SELECT 1 FROM calls WHERE request_id NOT IN "
+                          "(SELECT request_id FROM bindings) LIMIT 1").fetchone():
+                raise ValueError("This ledger holds charges without a recorded request. Resolve them before spending.")
 
     @contextmanager
     def _connect(self):

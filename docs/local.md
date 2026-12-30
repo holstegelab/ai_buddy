@@ -10,8 +10,9 @@
 | Run the low-depth workflow | Snakemake 7, bcftools 1.17 and `awk` from the [SNPs_buddy environment](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/envs/snp_buddies.yaml), `snp_buddies_env` |
 | Operate the Claude writer | [environment-writer.yml](../environment-writer.yml). See [hosted generation](handoff.md#hosted-generation). |
 
-A conda dry run could resolve `snp_buddies_env` on Linux. It has not been
-installed and tested as a whole.
+A solver dry run on 30 December 2026 could resolve `snp_buddies_env` for Linux,
+but nobody has installed and tested it as a whole. If setup fails, check its two
+similar channels, `default` and `defaults`, with the maintainer.
 
 ## The reviewed catalog
 
@@ -305,7 +306,7 @@ resolve inside `bin/` and `lib/` must be a real directory.
   for partial offload, for example `--gpu-layers 12`. The worker checks
   the requested count up to the number of available layers. CPU mode uses 0.
 
-Questions can have up to 4,000 characters. The worker reads only the runtime
+Questions can have up to 4,000 characters and 4,096 bytes, including the topic hint. The worker reads only the runtime
 and weights. It has no network and no access to lab data. If isolation fails,
 it stops.
 

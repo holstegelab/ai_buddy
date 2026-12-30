@@ -164,7 +164,7 @@ def _check_sources(repo: Path, revision: str, expected: dict[str, str], trees: t
 
 def _tree(repo: Path, revision: str) -> dict[str, str]:
     lines = git_read(repo, "ls-tree", "-r", revision).strip("\n").split("\n")
-    return {name: details.split()[2] for details, name in (line.split("\t", 1) for line in lines)}
+    return {name: details.split()[2] for details, name in (line.split("\t", 1) for line in lines if line)}
 
 
 def _moved(repo: Path, tips: set[str], expected: dict[str, str], scripts: dict) -> tuple[frozenset, tuple]:

@@ -84,6 +84,17 @@ class ConversationTests(unittest.TestCase):
                 (COMPLETE, "count samples with low or missing depth"),
                 (COMPLETE, "low depth for my sample list"),
                 (COMPLETE, "which samples have low depth"),
+                (COMPLETE, "low depth, treat missing data as low"),
+                (COMPLETE, "low depth, missing data excluded"),
+                (COMPLETE, "low depth percentage using observed samples"),
+                (COMPLETE, "divide low DP by samples with reported DP"),
+                (COMPLETE, "low depth, NA when all depths are missing"),
+                (COMPLETE, "low depth in fewer than 10 individuals"),
+                (COMPLETE, "how many sites have low depth"),
+                (OBSERVED, "low DP, include missing data in the denominator"),
+                (OBSERVED, "low DP, treat missing data as low"),
+                (OBSERVED, "low DP, denominator should be all"),
+                (carriers, "count carriers excluding missing DP"),
                 (OBSERVED, "low DP, denominator should include missing values"),
                 (carriers, "count partial genotypes as carriers"),
                 (carriers, "count people carrying both alternate alleles"),
@@ -110,6 +121,7 @@ class ConversationTests(unittest.TestCase):
                 (COHORT, "cohort AF using sample ID column 1"),
                 (COHORT, "cohort AF using headerless manifests"),
                 (COHORT, "cohort AF without headers"),
+                (COHORT, "allele frequencies with alternate depth at least 30"),
                 (COHORT, "cohort AF where FILTER=."),
                 (COHORT, "cohort AF with a minimum of 2 reads"),
                 (COHORT, "cohort AF, minimum odds ratio 30"),
@@ -139,6 +151,8 @@ class ConversationTests(unittest.TestCase):
             (COMPLETE, "low depth under 10x", 0),
             (COMPLETE, "What is the number of individuals below 10X coverage per SNP?", 0),
             (COMPLETE, "low depth across all samples, missing DP ignored", 0),
+            (COMPLETE, "low depth, threshold=10", 0),
+            ([*OBSERVED, "--empty", "NA"], "low DP as percentage of observed samples, NA when all depths are missing", 4),
             (carriers, "count carriers ignoring missing genotypes for all variants", 4),
             (COHORT, "Do allele frequencies differ between both cohorts (Fisher's exact test)?", 0),
             (COHORT, "cohort AF for DP >= 30", 0),
@@ -157,7 +171,7 @@ class ConversationTests(unittest.TestCase):
         question = "low depth in AD patients"
         code, text = run_cli([*base, question], ["yes"])
         self.assertEqual(code, 0)
-        self.assertIn("not applied by this calculation: ad, patients.", text)
+        self.assertIn("not covered by your choices: ad, patients.", text)
         code, text = run_cli([*base, question], ["no"])
         self.assertEqual(code, 3)
         self.assertNotIn("git --no-replace-objects", text)

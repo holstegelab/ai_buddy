@@ -78,7 +78,7 @@ python -B -m ai_buddy ask "Count carriers of each alternate allele" --request-ch
 
 **yes → diploid → exclude** confirms only the narrower whole-file question. Circle **Change preview**. Exit 4 is expected. Point to `"scope": "whole"`. The worksheet has three carriers overall, one in A and two in B. Group-specific proportions still need group membership, a rule for repeated samples and a denominator of genotyped people per group. The pilot’s multiallelic example counts three carriers of ALT 1 and one of ALT 2. The labels refer to alleles.
 
-**Stop at the preview.** Leave out `--queue`. Never run the displayed analysis commands on the invented paths. Keep questions guided. If someone asks for cases only or PASS with DP 50, show that the assistant names the condition it cannot apply and stops. Decline that scope. An age-adjusted regression also needs a different analysis.
+**Stop at the preview.** Leave out `--queue`. Never run the displayed analysis commands on the invented paths. Keep questions guided. If someone asks for cases only or PASS with DP 50, the assistant either stops or names the words it cannot cover and asks whether to continue. Answer **no**. An age-adjusted regression also needs a different analysis.
 
 **If the terminal fails**, read “I can suggest allele frequencies and missingness for each group” and “I can preview a carrier count across the file.” Have pairs circle the two worksheet choices and name what is missing. **If five minutes behind**, give the case fractions, let pairs calculate controls and read the second summary aloud. Preserve the invented comparison and closing question.
 

@@ -59,7 +59,7 @@ safety margin.
 - **Set the month** with `ledger.set_month("YYYY-MM", allowance=..., other=...)`.
   `other` is spending outside this ledger. Amounts are `Decimal` USD.
 - **Record an approval** with `ledger.record_approval(request_id, Decimal("6"))`
-  after checking it privately. `ledger.identify(gap)` gives the request ID.
+  after checking it privately. `ledger.identify(branch.gap)` gives the request ID.
   Zero revokes an approval. Approval to spend never authorizes a merge.
 - The request ID survives rebases, corrections and new months. A different
   denominator or all-missing policy is a different request.
@@ -83,8 +83,10 @@ the provider bills $3, $1 becomes available again.
    `ledger.reconcile(call_id, Decimal("3"))`. Never assume zero after a timeout
    or a rejected patch.
 4. If every earlier call failed, timed out or was interrupted **and** was confirmed
-   at exactly $0, you can send the original request again. In any other case a
-   repeat returns `duplicate`, and you need a [correction](#request-one-correction).
+   at exactly $0, you can send the original request again. A pending call, or one
+   without trustworthy usage, returns `held` for repeats and corrections until you
+   reconcile it. Otherwise a repeat returns `duplicate`, and you need a
+   [correction](#request-one-correction).
 
 Never retry automatically. A timed-out call may still be charged.
 
@@ -142,7 +144,7 @@ free text. If no reason fits, keep the request local.
 | `overwrite` | The carrier script does not preserve an existing output. |
 
 Add `correction_of=last_call_id, correction_reason="diagnostic"` to `dispatch`.
-Use the latest completed call. The correction gets its own reservation under the
+`last_call_id` is the last `id` in `ledger.history(request_id)`. The correction gets its own reservation under the
 same request, and its patch replaces the earlier one. Review it from the start.
 
 ## Inspect and check a candidate
@@ -159,12 +161,15 @@ Two known depth fixtures are already inspected. For any other code:
 3. Pass the dedicated analysis environment as `runtime=prefix`.
 
 ```python
+from ai_buddy.review import Inspection, review
+
 report = review(branch, runtime=prefix, inspection=inspection,
                 model=model, llama_runtime=llama_runtime)
 report.require_current(branch, publication=True)
 ```
 
-Llama uses four CPU threads and 120 seconds by default. On a GPU, use the CUDA
+Llama uses four CPU threads and 120 seconds by default. Change them with
+`llama_threads` and `llama_timeout` here, or `threads` and `timeout` in `draft_notes`. On a GPU, use the CUDA
 prefix and `gpu_layers=-1`. An uncertain review stops and needs a bioinformatician.
 
 | Checks | Analysis environment | System |
@@ -241,7 +246,10 @@ new report to `publisher.publish` to update the same pull request.
 ## Notify the human reviewer
 
 The [journal](../ai_buddy/notifications.py) tracks the email and the GitHub
-request separately, for one reviewer per request.
+request separately, for one reviewer per request. Open it with
+`journal = Notifications(Path("/example/private/notifications.sqlite3"))` from
+`ai_buddy.notifications`, and reuse that file after every restart. A new file
+forgets what was already sent.
 
 1. Set `AI_BUDDY_REVIEWER_LOGIN` and `AI_BUDDY_REVIEWER_EMAIL` privately. Pin the
    pair with `journal.select(pub, Reviewer.from_env())`.
@@ -259,7 +267,8 @@ request separately, for one reviewer per request.
 | `stale`, `not_ready` | Check the branch, base, notes and report. |
 | `superseded` | A new commit needs its own request. Call `ready` with the final revision. |
 | `failed` | Fix the cause, then use `retry=True`. |
-| `uncertain` | Stop. The service may have accepted it. Check its records, then use `journal.reconcile(pub, event, accepted=...)`. |
+| `ready` | The pull request is marked ready but no review is requested yet. Call `journal.ready` again. |
+| `uncertain` | The service may have accepted it. Stop any active sender, then check the service's records. Only with evidence use `journal.reconcile(pub, event, accepted=...)`. Otherwise leave it uncertain. |
 
 `journal.status(pub, event)` reads the stored result. `journal.live_status(pub, github)`
 reads GitHub without sending anything. `absent` does not authorize a resend.

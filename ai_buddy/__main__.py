@@ -14,7 +14,8 @@ from .catalog import CARRIER, CATALOG, COHORT, Catalog, CatalogError, DEFAULT_RE
 from .llama import LlamaError, QuestionError, ReplyError, clarification_session, clarify
 from .pilot import DepthRequest, recommend, recommend_cohort
 from .queue import enqueue
-from .scope import carrier_conflict, cohort_conflict, depth_conflict, unused
+from .scope import (carrier_conflict, cohort_conflict, depth_conflict, unused_carriers, unused_cohort,
+                    unused_depth)
 
 
 SCOPES = {
@@ -154,15 +155,15 @@ def _clarify(task: str, calculation: str = "") -> int:
     return 3
 
 
-def _covered(args, *, numbers=None, labels=()) -> bool:
+def _covered(args, words: list[str], calculation: str = "") -> bool:
     """Never drop part of a question silently. A batch command stops, a person can agree."""
-    words = unused(args.task, args.question or "", numbers=numbers, labels=labels)
     if not words:
         return True
-    print("These parts of your question are not applied by this calculation: " + ", ".join(words) + ".")
+    print("These parts of your question are not covered by your choices: " + ", ".join(words) + ".")
     if args.non_interactive:
-        print("Leave out the question text to use only the options.")
+        print("Change the options, or leave out the question text to use only the options.")
         return False
+    print(calculation or SCOPES[args.task] + ".")
     return input("Continue without them? [yes/no] ").strip().lower() in ("yes", "y")
 
 
@@ -176,12 +177,13 @@ def _depth(args, catalog: Catalog) -> int:
         prompt = "If no depths are reported, mark the percentage NA, skip the row or report zero? [NA/skip/zero]"
         if not _answers(args, {"empty": prompt}):
             return 3
-    if (depth_conflict(args.question or "", request, args.empty)
-            or not _covered(args, numbers={"threshold": request.threshold})):
-        all_missing = args.empty or ("0.00%" if request.missing == "ignore" else "100.00%")
-        return _clarify("low-depth", f"Selected FORMAT/DP < {request.threshold} reads. Missing DP in count = "
-                        f"{request.missing}. Denominator = {request.denominator}. "
-                        f"All depths missing = {all_missing}.")
+    all_missing = args.empty or ("0.00%" if request.missing == "ignore" else "100.00%")
+    calculation = (f"Selected FORMAT/DP < {request.threshold} reads. Missing DP in count = {request.missing}. "
+                   f"Denominator = {request.denominator}. All depths missing = {all_missing}.")
+    question = args.question or ""
+    if (depth_conflict(question, request)
+            or not _covered(args, unused_depth(question, request, args.empty), calculation)):
+        return _clarify("low-depth", calculation)
     message, match = recommend(catalog, request, args.vcf, empty=args.empty)
     print(message)
     if match:
@@ -219,7 +221,7 @@ def _carriers(args, catalog: Catalog) -> int:
     print(carriers.EXAMPLE)
     if not _answers(args, CARRIER_CHOICES):
         return 3
-    if not _covered(args):
+    if not _covered(args, unused_carriers(args.question or "")):
         return _clarify("carriers")
     request = CarrierRequest(args.ploidy, args.missing_gt)
     differences = request.differences(catalog)
@@ -353,15 +355,17 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
         return 3
     if args.header not in ("yes", "no"):
         raise ValueError("Choose yes or no for the manifest header.")
-    if (cohort_conflict(args.question or "", args.min_dp, args.sample_column, args.header == "yes")
-            or not _covered(args, numbers={"min_dp": args.min_dp, "sample_column": args.sample_column},
-                            labels=[item.partition("=")[0] for item in args.cohort])):
-        depth = f"FORMAT/DP >= {args.min_dp} reads" if args.min_dp else "no depth filter"
-        return _clarify("cohort-af", f"Complete GT calls, {depth}, no FILTER check. "
-                        f"Sample column {args.sample_column}, header = {args.header}. "
-                        "AF divides ALT copies by called alleles. Missingness uses matched samples.")
+    header, question = args.header == "yes", args.question or ""
+    labels = [item.partition("=")[0] for item in args.cohort]
+    calculation = (f"Complete GT calls, {f'FORMAT/DP >= {args.min_dp} reads' if args.min_dp else 'no depth filter'}, "
+                   f"no FILTER check. Sample column {args.sample_column}, header = {args.header}. "
+                   "AF divides ALT copies by called alleles. Missingness uses matched samples.")
+    settings = args.min_dp, args.sample_column, header
+    if (cohort_conflict(question, *settings)
+            or not _covered(args, unused_cohort(question, *settings, labels), calculation)):
+        return _clarify("cohort-af", calculation)
     print(recommend_cohort(catalog, args.vcf, args.cohort, sample_column=args.sample_column,
-                           has_header=args.header == "yes", min_dp=args.min_dp))
+                           has_header=header, min_dp=args.min_dp))
     return 0
 
 
