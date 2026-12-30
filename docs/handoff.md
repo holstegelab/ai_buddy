@@ -113,8 +113,9 @@ with hosted_client(authorized=True) as client:
 ```
 
 - `hosted_client` yields `None`, and the request stays local, without explicit
-  authorization, a key or the pinned SDK. It ignores proxy settings and
-  custom headers, refuses redirects, waits up to 10 minutes and never retries.
+  authorization, a key or the pinned SDK, or if `ANTHROPIC_CUSTOM_HEADERS` is set.
+  It ignores proxy settings, refuses redirects, waits up to 10 minutes and
+  never retries.
 - Only fixed prompts with an approved digest are sent. They hold instructions,
   public code excerpts and invented examples in at most 2,048 bytes. Token counting
   also sends this text to Anthropic.
