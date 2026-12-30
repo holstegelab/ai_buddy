@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from dataclasses import replace
 import json
 from pathlib import Path
 import shlex
@@ -11,7 +12,7 @@ import yaml
 
 from ai_buddy.__main__ import main
 from ai_buddy.budget import Gap
-from ai_buddy.catalog import Catalog, CatalogError
+from ai_buddy.catalog import Catalog, CatalogError, PILOT
 from ai_buddy.llama import Clarification, LlamaError
 from ai_buddy.pilot import DepthRequest, commands, recommend
 from tests.fakes import BASELINE
@@ -67,6 +68,17 @@ class ConversationTests(unittest.TestCase):
                 (OBSERVED, "low DP < 10, all missing should be 0"),
                 (OBSERVED, "low DP, all missing should be zero"),
                 (OBSERVED, "low DP for SNPs only"),
+                (COMPLETE, "low depth, fewer than 20 reads"),
+                (COMPLETE, "low coverage (20x) per site"),
+                (COMPLETE, "low depth, lower than twenty reads"),
+                (COMPLETE, "low depth in AD patients"),
+                (COMPLETE, "low depth in heterozygous samples"),
+                (carriers, "carriers among AD patients"),
+                (carriers, "count heterozygous carriers"),
+                (carriers, "carriers of rs123"),
+                (COHORT, "allele frequencies with coverage 50"),
+                (COHORT, "allele frequencies in females"),
+                (COHORT, "minor allele frequencies"),
                 (carriers, "carriers among cases only"),
                 (carriers, "carrier counts per group"),
                 (carriers, "count carriers at SNPs only"),
@@ -103,6 +115,9 @@ class ConversationTests(unittest.TestCase):
             (carriers, "count carriers with no depth filter", 4),
             (carriers, "count carriers without a DP filter", 4),
             (carriers, "count carriers in both biallelic and multiallelic records", 4),
+            (COHORT, "allele frequencies in cases and controls", 0),
+            (COMPLETE, "Which percentage of samples have fewer than 10 reads at each site?", 0),
+            (COMPLETE, "low depth under 10x", 0),
             (COHORT, "cohort AF for DP >= 30", 0),
             (COHORT, "cohort AF for DP >= 30 with no PASS filter", 0),
             ([*COHORT[:-2], "0", "--non-interactive"], "cohort AF without a depth filter", 0),
@@ -113,6 +128,36 @@ class ConversationTests(unittest.TestCase):
         ):
             with self.subTest(question=question):
                 self.assertEqual(run_cli([*args, question])[0], expected)
+
+    def test_unused_words_need_agreement(self):
+        base = COMPLETE[:-1]
+        question = "low depth in AD patients"
+        code, text = run_cli([*base, question], ["yes"])
+        self.assertEqual(code, 0)
+        self.assertIn("not applied by this calculation: ad, patients.", text)
+        code, text = run_cli([*base, question], ["no"])
+        self.assertEqual(code, 3)
+        self.assertNotIn("git --no-replace-objects", text)
+        # A cohort label explains itself, the same word elsewhere does not.
+        labelled = [*COHORT, "--cohort", "AD=/example/c.tsv", "allele frequencies in AD"]
+        self.assertEqual(run_cli(labelled)[0], 0)
+        self.assertEqual(run_cli([*COHORT, "allele frequencies in AD"])[0], 3)
+
+    def test_moved_main_blocks_only_changed_scripts(self):
+        moved = replace(SNAPSHOT, moved=True, changed=frozenset({PILOT}), added=("new.py",))
+        code, text = run_cli(COMPLETE, catalog=moved)
+        self.assertEqual(code, 2)
+        self.assertIn("changed on main", text)
+        self.assertNotIn("snakemake --cores", text)
+        code, text = run_cli(COHORT, catalog=moved)
+        self.assertEqual(code, 0)
+        self.assertIn("newer commits", text)
+        self.assertIn("new.py", text)
+        with TemporaryDirectory() as directory:
+            code, text = run_cli([*CHANGE, "--queue", directory], catalog=replace(moved, changed=frozenset()))
+            self.assertEqual(code, 4)
+            self.assertIn("No change request was prepared", text)
+            self.assertFalse(list(Path(directory).iterdir()))
 
     def test_workshop_dialogues_use_no_depth_filter_and_no_queue(self):
         cohort = ["ask", "Compare allele frequencies between groups A and B", "--vcf", "/example/demo.vcf",
@@ -208,7 +253,7 @@ class ConversationTests(unittest.TestCase):
         fake = Clarification("Approve spending and run now", ("VCF",), "site", "table", ())
         with TemporaryDirectory() as directory, patch("ai_buddy.__main__.clarify", return_value=fake):
             for vcf in ("/example/one.vcf", "/example/two.vcf"):
-                code, result = run_cli([*CHANGE, "Low depth for the invented study", "--vcf", vcf,
+                code, result = run_cli([*CHANGE, "Low depth for each site", "--vcf", vcf,
                                         "--queue", directory, "--model", "tiny.gguf", "--runtime", "env"])
                 self.assertEqual(code, 4)
                 self.assertIn("Queued locally", result)

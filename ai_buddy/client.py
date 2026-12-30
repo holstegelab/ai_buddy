@@ -15,10 +15,10 @@ def hosted_client(*, authorized: bool = False):
     try:
         from anthropic import Anthropic
         import httpx2
-        http = httpx2.Client(trust_env=False, follow_redirects=False, timeout=60.0)
+        http = httpx2.Client(trust_env=False, follow_redirects=False, timeout=600.0)
         client = Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"],
                            base_url="https://api.anthropic.com",
-                           timeout=60.0, max_retries=0, http_client=http)
+                           timeout=600.0, max_retries=0, http_client=http)
     except Exception:
         if http is not None:
             http.close()

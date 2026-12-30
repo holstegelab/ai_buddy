@@ -27,11 +27,19 @@ class CatalogError(Exception):
     """Missing or inconsistent evidence is not evidence of a coding gap."""
 
 
+class ScriptChanged(CatalogError):
+    """One script needs a new review. The others are unaffected."""
+
+
 @dataclass(frozen=True)
 class Catalog:
     repo: Path
     revision: str
     scripts: dict[str, dict]
+    # Filled in only when main has moved past the reviewed revision.
+    moved: bool = False
+    changed: frozenset[str] = frozenset()
+    added: tuple[str, ...] = ()
 
 
 def _objects(repo: Path, *args: str, data: bytes = b"") -> bytes:
@@ -154,8 +162,29 @@ def _check_sources(repo: Path, revision: str, expected: dict[str, str], trees: t
     return digests
 
 
-def load_catalog(repo: Path = DEFAULT_REPO, path: Path = CATALOG) -> Catalog:
-    """Fail closed on a changed main, a known newer remote ref or a stale entry."""
+def _tree(repo: Path, revision: str) -> dict[str, str]:
+    lines = git_read(repo, "ls-tree", "-r", revision).splitlines()
+    return {name: details.split()[2] for details, name in (line.split("\t", 1) for line in lines)}
+
+
+def _moved(repo: Path, tips: set[str], expected: dict[str, str], scripts: dict) -> tuple[frozenset, tuple]:
+    """Find reviewed scripts affected by newer commits, and files nobody has reviewed."""
+    trees = [_tree(repo, tip) for tip in tips]
+    changed = set()
+    for script in scripts:
+        # Manual entries may import any support file. A README edit affects none of them.
+        needs = {PILOT: [ENV_FILE], CARRIER: [ENV_FILE], COHORT: []}.get(script, [ENV_FILE, "constants.py"])
+        if any(tree.get(name) != expected[name] for tree in trees for name in (script, *needs)):
+            changed.add(script)
+    return frozenset(changed), tuple(sorted({name for tree in trees for name in tree} - expected.keys()))
+
+
+def load_catalog(repo: Path = DEFAULT_REPO, path: Path = CATALOG, *, allow_moved: bool = False) -> Catalog:
+    """Verify the pinned revision.
+
+    By default a newer main stops everything, because a coding request or publication must
+    start from it. Displaying a pinned command only needs that script to be unchanged.
+    """
     revision, support, scripts = _metadata(path)
     repo = repo.absolute()
     refs = git_read(repo, "for-each-ref", "--format=%(refname) %(objectname)",
@@ -163,7 +192,8 @@ def load_catalog(repo: Path = DEFAULT_REPO, path: Path = CATALOG) -> Catalog:
     tips = dict(line.split(" ", 1) for line in refs.splitlines())
     if "refs/heads/main" not in tips:
         raise CatalogError("Catalog unavailable. No local main branch.")
-    if any(tip != revision for tip in tips.values()):
+    newer = set(tips.values()) - {revision}
+    if newer and not allow_moved:
         raise CatalogError("Stale catalog. Compare local main and origin/main with the reviewed pin "
                            f"{revision} before recommending scripts.")
     observed, trees = _inventory(repo, revision)
@@ -179,4 +209,6 @@ def load_catalog(repo: Path = DEFAULT_REPO, path: Path = CATALOG) -> Catalog:
         binding = {"contract": version, "source_sha256": digests[expected[script]], "notes_blob": expected[notes]}
         if scripts[script].get("reviewed_notes") != binding:
             raise CatalogError("Recheck the reviewed source, notes and contract version before using this pin.")
+    if newer:
+        return Catalog(repo, revision, scripts, True, *_moved(repo, newer, expected, scripts))
     return Catalog(repo, revision, scripts)

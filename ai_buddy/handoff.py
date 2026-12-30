@@ -131,7 +131,11 @@ def _usage(reply) -> dict:
 
 
 def _text(reply, rates: Rates) -> str:
+    # Current models think by default and put those blocks before the text.
     blocks = getattr(reply, "content", None)
+    if isinstance(blocks, list):
+        blocks = [block for block in blocks
+                  if getattr(block, "type", None) not in ("thinking", "redacted_thinking")]
     if (getattr(reply, "type", None) != "message" or getattr(reply, "role", None) != "assistant"
             or getattr(reply, "stop_reason", None) != "end_turn"
             or getattr(reply, "model", None) != rates.model

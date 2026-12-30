@@ -165,6 +165,40 @@ for turn, line in enumerate(sys.stdin, 1):
             self.assertNotIn("threshold 10", str(ask.call_args_list))
             session.return_value.__exit__.assert_called_once()
 
+    def test_unusable_reply_keeps_the_model_loaded(self):
+        code = f"""
+import sys, json
+for turn, line in enumerate(sys.stdin, 1):
+    answer = [None, {{**{REPLY!r}, "output": "x" * 450}}, {REPLY!r}][turn - 1]
+    print(json.dumps({{"turn": turn, "offloaded": None, "answer": answer}}), flush=True)
+"""
+        with self.worker(code) as ask:
+            for _ in range(2):
+                with self.assertRaises(llama.ReplyError):
+                    ask("low depth")
+            self.assertEqual(ask("low depth").output, REPLY["output"])
+        with patch("ai_buddy.__main__.clarification_session") as session:
+            session.return_value.__enter__.return_value.side_effect = llama.ReplyError("bad")
+            code, text = run_cli(["ask", "--llama", "cpu", "--session", "low depth"],
+                                 ["yes", "10", "ignore", "all", "/quit"])
+        self.assertEqual(code, 0)
+        self.assertIn("Continuing with the questionnaire", text)
+        self.assertIn("snakemake --cores", text)
+
+    def test_worker_survives_a_malformed_generation(self):
+        lines = [json.dumps({"question": q}).encode() + b"\n" for q in ("one", "two")]
+        stdin = Mock()
+        stdin.buffer.readline.side_effect = [*lines, b""]
+        output = StringIO()
+        good = llama._parse(json.dumps(REPLY).encode())
+        with (patch("sys.stdin", stdin), patch("ai_buddy.llama._load_model", return_value=(Mock(), None)),
+              patch("ai_buddy.llama._infer", side_effect=[llama.LlamaError("cut off"), good]),
+              redirect_stdout(output)):
+            llama._serve(1, 0, True)
+        first, second = map(json.loads, output.getvalue().splitlines())
+        self.assertIsNone(first["answer"])
+        self.assertEqual((second["turn"], second["answer"]["goal"]), (2, REPLY["goal"]))
+
     def test_timings_separate_lookup_and_reply_without_recording_the_question(self):
         output, timings = StringIO(), StringIO()
         # Two prompts with a long pause between them and a single worker load.

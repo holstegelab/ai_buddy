@@ -5,12 +5,30 @@ import re
 from .pilot import DepthRequest
 
 
-_SUBSET = (r"\b(cases?|controls?|groups?|cohorts?|subsets?|manifest|ancestry|"
-           r"males?|females?|affected|unaffected|unrelated|proband[s]?|selected samples|"
-           r"sample list|per[ -](sample|individual|person))\b")
-_FILTERS = (r"\bfilter\s*=|\b(bed|regions?|chromosomes?|chr(?:\d+|x|y|m)|gq|qual|pass|passing|"
-            r"biallelic|(?:snps?|snvs?|indels?)[ -]only|only (?:snps?|snvs?|indels?)|"
-            r"adjusted|regression|covariates?)\b")
+# Words that a supported calculation already covers. Anything else in a question
+# is reported back, because a list of unsupported conditions is never complete.
+_COMMON = """
+a about an and any are as at be by calculate can change compute could count counts counting do does each every file
+find for from genetic get give have how i if in instead is it list many me my need now number of on or our per please
+position positions record records report row rows run sample samples show site sites submit jobs table tell
+that the then there this to tsv us variant variants vcf want we what where which whole with within would you your
+"""
+_WORDS = {
+    "low-depth": """
+        all below coverage covered cut cutoff denominator depth depths divide divided dividing dp drop dropping
+        empty exclude excluding fewer format fraction had ignore ignoring include including less locus loci
+        low lower mark missing na non not numerator observed off omit omitting only percent percentage
+        percentages proportion read reads reported return should skip strictly than threshold treat treating
+        under use using value values when without x zero""",
+    "carriers": """
+        allele alleles alternate alt both calls carrier carriers carry carrying distinct diploid exclude
+        excluding genotype genotypes gt individuals missing partial people""",
+    "cohort-af": """
+        af allele alleles allelic alternate alt between case cases cohort cohorts column compare comparing
+        comparison control controls cut cutoff depth dp exact filter filtering fisher format frequencies
+        frequency group groups has header headers id ids least manifest manifests min minimum missingness odds
+        off p pvalue pvalues ratio ratios reads threshold using value values versus vs without""",
+}
 _SITE_DP = r"\b(?:info\s*[/.:]\s*dp|(?:site|record)[ -](?:level )?(?:depth|dp))\b"
 _NO_DP = (r"\b(?:no|without(?: an?)?|disabled?|do not apply) (?:minimum |min )?"
           r"(?:depth|dp)[ -]filter(?:ing|s)?\b")
@@ -23,18 +41,25 @@ def _clean(question: str) -> str:
                   r"(?:pass|qual|gq)[ -]filter(?:ing|s)?|region filters?)\b", "", text)
 
 
+def unused(task: str, question: str, *, numbers=(), labels=()) -> list[str]:
+    """List the words and numbers in a question that the calculation will not apply."""
+    text = re.sub(_NO_DP, "", _clean(question))
+    known = {*_COMMON.split(), *_WORDS[task].split(), *(str(number) for number in numbers)}
+    for label in labels:
+        known.update(_tokens(label.casefold()))
+    return list(dict.fromkeys(token for token in _tokens(text) if token not in known))
+
+
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"\d+(?:\.\d+)?|[^\W\d_]+", text)
+
+
 def depth_conflict(question: str, request: DepthRequest, empty: str | None) -> bool:
     text = _clean(question)
-    if (re.search(_SUBSET, text) or re.search(_FILTERS, text) or re.search(_SITE_DP, text)
-            or re.search(r"\b(carriers?|per[ -]allele|mean|median|average|genotyped samples|"
-                         r"called genotypes?|complete (?:gt|genotypes?))\b", text)
-            or re.search(r"<\s*=|≤|>|≥|\b(at most|or less|or fewer|or lower|above|greater than|at or below|"
-                         r"less than or equal|up to|at least)\b", text)):
+    if (re.search(_SITE_DP, text) or re.search(r"\bper[ -](?:sample|individual|person)\b", text)
+            or re.search(r"<\s*=|≤|>|≥|\b(?:or less|or fewer|or lower|or below|not (?:below|under|less|fewer|lower))\b",
+                         text)):
         return True
-    for cutoff in re.findall(r"(?:<|below\b|under\b|less than\b|(?:threshold|cut[ -]?off)\b\s*(?:of|=|:)?)"
-                             r"\s*(\d+(?:\.\d+)?)", text):
-        if cutoff.lstrip("0") != str(request.threshold):
-            return True
     return _missing_conflict(text, request, empty)
 
 
@@ -70,19 +95,13 @@ def _missing_conflict(text: str, request: DepthRequest, empty: str | None) -> bo
 
 
 def carrier_conflict(question: str) -> bool:
-    text = re.sub(_NO_DP, "", _clean(question))
-    return bool(re.search(_SUBSET, text) or re.search(_FILTERS, text) or re.search(
-        r"\b(haploid|polyploid|triploid|copies|dosage|frequenc(?:y|ies)|percentages?|proportions?|"
-        r"dp|depth|bcf|gz|(?:includ(?:e|ing)|count(?:ing)?|keep(?:ing)?) (?:missing|partial(?:ly)?|incomplete)|"
-        r"only (?:if|when) (?:gt|genotype) is (?:missing|partial|incomplete)|"
-        r"(?:heterozyg\w*|homozyg\w*|phased|unphased) only|"
-        r"only (?:heterozyg\w*|homozyg\w*|phased|unphased))\b", text))
+    return bool(re.search(r"\bper[ -](?:sample|individual|person|genotype)\b", _clean(question)))
 
 
 def cohort_conflict(question: str, min_dp: int, sample_column: int, header: bool) -> bool:
     text = _clean(question)
-    if (re.search(_FILTERS, text) or re.search(_SITE_DP, text)
-            or re.search(r"\b(carriers?|indels?|manhattan|plots?|cases only|controls only|per[ -]sample)\b", text)):
+    if (re.search(_SITE_DP, text)
+            or re.search(r"\b(?:(?:cases|controls) only|only (?:cases|controls)|per[ -]sample)\b", text)):
         return True
     if re.search(_NO_DP, text) and min_dp != 0:
         return True
