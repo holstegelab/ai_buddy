@@ -1,0 +1,61 @@
+# Review this entire snapshot again when moving the pin. The blob IDs are
+# from git ls-tree -r on main. Unlisted or changed files require review.
+revision: 5994c98a35251e3d7987499c5bf10f7fd31709e8
+support:
+  README.md: d3becbff5c422a45e2f4cf414b6cc81873cbd4a5
+  envs/snp_buddies.yaml: 3cba4d534914eae64c74e6641472dea42b7a5d3a
+  constants.py: 5cc10278bc7b39f5be25c5c7f2a7ed937bab24d6
+scripts:
+  low_dp_counts.smk:
+    blob: 08ca0d9246db5af6795b1a3f8e4e8fbce3f544e9
+    task: low_depth
+    support: "Use ask --task low-depth for the whole VCF. Region mode requires manual inspection."
+    example: "ask --task low-depth --vcf /example/demo.vcf --threshold 10 --missing ignore --denominator all"
+    interface: "Snakemake --config vcf=FILE [region=BED]"
+    environment: "envs/snp_buddies.yaml (snp_buddies_env, Snakemake 7, bcftools 1.17, awk)"
+    assumptions: "One row per VCF record. Requires samples and per-sample depth (FORMAT/DP). No genotype or quality filter."
+    output: "Before first dot + .low_dp_counts.tsv, no header, CHROM, POS (1-based), count, percentage (2 decimals)."
+    side_effects: "Whole file scan. Unquoted paths. Region mode forces compression and indexing beside input and writes tmp_filtered.vcf."
+    match:
+      threshold: 10
+      comparison: "<"
+      missing: ignore
+      denominator: all
+      scope: whole
+  Extract_SNPs.smk:
+    blob: acf9dc076c85bc60b7da3d19ea9e20ea96047e16
+    task: extract_variants
+    support: "Manual inspection only. Confirm part names, annotation fields, build, coordinates and filtering."
+    interface: "Snakemake --config gene=NAME or bed=BED, input_dir=DIR"
+    environment: envs/snp_buddies.yaml
+    assumptions: "Annotated VCF parts from constants.py. Excludes uncalled sites. Filters on QUAL>20 and FORMAT/DP>10 before the low-depth table."
+    output: "Target directory with gathered and filtered VCFs, stats and a low-depth TSV."
+    side_effects: "Temporary VCFs and benchmarks. Paths interpolated in shell. Supply a directory explicitly."
+  Sample_by_samplename.smk:
+    blob: 93c1423ee47f1a8a1ab4b9fa82004729b8a6f7f3
+    task: extract_samples
+    support: "Manual inspection only. Check sample IDs, part names and combined output naming."
+    interface: "Snakemake --config sample_names=ID,ID dir_name=NAME input_dir=DIR"
+    environment: envs/snp_buddies.yaml
+    assumptions: "Annotated VCF parts from constants.py. Comma-separated IDs select sample columns together."
+    output: "Combined subset VCF under the chosen directory."
+    side_effects: "Temporary compressed VCFs and benchmarks. Shell interpolation of names and paths."
+  Extract_samples.py:
+    blob: 64bfe9f6b3dd11c029154b943084526c13058c4f
+    task: sample_variants
+    support: "Manual inspection only. Check the interactive prompts, required fields and annotation rules."
+    interface: "Interactive prompts for VCF and two output paths."
+    environment: "envs/snp_buddies.yaml (PyVCF)"
+    assumptions: "GT type 1 or 2, DP>=10, GQ>=20, expects AD. Importance uses annotation heuristics."
+    output: "Two sample variant TSVs. Second includes Importance and INFO fields."
+    side_effects: "Stores calls in memory and overwrites both output files."
+  cohort_af_pvalues.py:
+    blob: e7deb6652a7d5babf3772013ad35fd89978be99e
+    task: cohort_af
+    support: "Use ask --task cohort-af for the TSV. Plotting and custom missing-value labels require manual inspection."
+    example: "ask --task cohort-af --vcf /example/demo.vcf --cohort Cases=/example/a.tsv --cohort Controls=/example/b.tsv --sample-column 2 --header yes --min-dp 30"
+    interface: "Python --vcf FILE --cohort NAME=TSV (repeatable) --output TSV [--sample-column N --has-header --min-dp N --missing-value TEXT --manhattan-prefix PREFIX --genome-wide-threshold P]"
+    environment: "Python 3.10+ standard library. Optional matplotlib for plots."
+    assumptions: "Filtered VCF with GT and matching tab-delimited manifests. Only fully called genotypes. One row per ALT with single-character REF and ALT, including non-base symbols. No FILTER check."
+    output: "TSV with chrom, pos (1-based), snp_id, ref, alt, AF (fraction) and missingness_pct per cohort. Each pair gets an allele odds ratio and two-sided Fisher p-value."
+    side_effects: "Scans the whole VCF, overwrites the output and stores p-values for every cohort pair in memory even without plots. Duplicate ID warnings may contain identifiers."

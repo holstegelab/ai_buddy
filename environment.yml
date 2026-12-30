@@ -1,0 +1,7 @@
+name: ai_buddy
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - pyyaml>=6
+  - git>=2.30
