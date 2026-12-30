@@ -281,6 +281,20 @@ class HandoffTests(PrivatePilot):
         self.assertEqual(self.send(good).status, "duplicate")
         self.assertEqual(len(good.calls), 1)
 
+    def test_free_failure_of_a_correction_never_reopens_the_original(self):
+        first = self.send(FakeClient("not a patch"))
+        self.assertEqual(first.status, "invalid")
+        self.ledger.reconcile(first.decision.call_id, Decimal("0.4"))
+        broken = FakeClient("unused")
+        broken.reply = TimeoutError()
+        second = self.send(broken, correction=first.decision.call_id, reason="patch_format")
+        self.assertEqual(second.status, "timeout")
+        self.ledger.reconcile(second.decision.call_id, Decimal("0"))
+        good = FakeClient(sample_patch(self.source))
+        self.assertEqual(self.send(good).status, "duplicate")
+        self.assertEqual(good.calls, [])
+        self.assertEqual(self.send(good, correction=second.decision.call_id, reason="patch_format").status, "received")
+
     def test_thinking_before_the_patch_is_ignored(self):
         thinking = SimpleNamespace(type="thinking", thinking="", signature="invented")
         client = FakeClient(sample_patch(self.source))

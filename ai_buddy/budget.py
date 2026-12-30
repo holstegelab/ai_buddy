@@ -283,14 +283,14 @@ class Ledger:
             "(COALESCE(input_tokens, 0) = 0 OR COALESCE(output_tokens, 0) = 0))) LIMIT 1",
             (key,)).fetchone():
             return "held"
-        last = db.execute("SELECT id, outcome, billed FROM calls "
-                          "WHERE request_id=? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
-        if last and correction_of is None:
-            # A confirmed free failure produced nothing to correct, so the original can be sent again.
-            free = last["billed"] == 0 and last["outcome"] in ("failed", "timeout", "interrupted")
-            return None if free else "duplicate"
-        if correction_of is not None and (type(correction_of) is not int or not last
-                                          or correction_of != last["id"]):
+        if correction_of is None:
+            # Confirmed free failures produced nothing to correct, so the original can be sent
+            # again. Any other earlier call needs an explicit correction.
+            return "duplicate" if db.execute(
+                "SELECT 1 FROM calls WHERE request_id=? AND NOT (billed IS 0 AND "
+                "outcome IN ('failed', 'timeout', 'interrupted')) LIMIT 1", (key,)).fetchone() else None
+        last = db.execute("SELECT id FROM calls WHERE request_id=? ORDER BY id DESC LIMIT 1", (key,)).fetchone()
+        if type(correction_of) is not int or not last or correction_of != last["id"]:
             return "stale_correction"
         return None
 

@@ -73,6 +73,20 @@ class ConversationTests(unittest.TestCase):
                 (COMPLETE, "low depth, lower than twenty reads"),
                 (COMPLETE, "low depth in AD patients"),
                 (COMPLETE, "low depth in heterozygous samples"),
+                (COMPLETE, "sites where fewer than 10 percent of samples have low depth"),
+                (COMPLETE, "how many samples do not have low depth"),
+                (COMPLETE, "samples with DP =< 10"),
+                (COMPLETE, "samples with coverage 10+"),
+                (COMPLETE, "exclude sites with low coverage"),
+                (COMPLETE, "low DP in sample 10"),
+                (COMPLETE, "low DP, missing should be low"),
+                (COMPLETE, "low DP, do not ignore missing DP"),
+                (COMPLETE, "count samples with low or missing depth"),
+                (COMPLETE, "low depth for my sample list"),
+                (COMPLETE, "which samples have low depth"),
+                (OBSERVED, "low DP, denominator should include missing values"),
+                (carriers, "count partial genotypes as carriers"),
+                (carriers, "count people carrying both alternate alleles"),
                 (carriers, "carriers among AD patients"),
                 (carriers, "count heterozygous carriers"),
                 (carriers, "carriers of rs123"),
@@ -95,6 +109,11 @@ class ConversationTests(unittest.TestCase):
                 (COHORT, "cohort AF with no depth filter"),
                 (COHORT, "cohort AF using sample ID column 1"),
                 (COHORT, "cohort AF using headerless manifests"),
+                (COHORT, "cohort AF without headers"),
+                (COHORT, "cohort AF where FILTER=."),
+                (COHORT, "cohort AF with a minimum of 2 reads"),
+                (COHORT, "cohort AF, minimum odds ratio 30"),
+                (COHORT, "cohort AF without controls"),
             ):
                 if args is OBSERVED:
                     args = [*args, "--empty", "NA"]
@@ -118,6 +137,10 @@ class ConversationTests(unittest.TestCase):
             (COHORT, "allele frequencies in cases and controls", 0),
             (COMPLETE, "Which percentage of samples have fewer than 10 reads at each site?", 0),
             (COMPLETE, "low depth under 10x", 0),
+            (COMPLETE, "What is the number of individuals below 10X coverage per SNP?", 0),
+            (COMPLETE, "low depth across all samples, missing DP ignored", 0),
+            (carriers, "count carriers ignoring missing genotypes for all variants", 4),
+            (COHORT, "Do allele frequencies differ between both cohorts (Fisher's exact test)?", 0),
             (COHORT, "cohort AF for DP >= 30", 0),
             (COHORT, "cohort AF for DP >= 30 with no PASS filter", 0),
             ([*COHORT[:-2], "0", "--non-interactive"], "cohort AF without a depth filter", 0),
@@ -147,7 +170,7 @@ class ConversationTests(unittest.TestCase):
         moved = replace(SNAPSHOT, moved=True, changed=frozenset({PILOT}), added=("new.py",))
         code, text = run_cli(COMPLETE, catalog=moved)
         self.assertEqual(code, 2)
-        self.assertIn("changed on main", text)
+        self.assertIn("differs on main", text)
         self.assertNotIn("snakemake --cores", text)
         code, text = run_cli(COHORT, catalog=moved)
         self.assertEqual(code, 0)

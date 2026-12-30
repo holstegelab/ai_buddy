@@ -154,7 +154,7 @@ def _clarify(task: str, calculation: str = "") -> int:
     return 3
 
 
-def _covered(args, *, numbers=(), labels=()) -> bool:
+def _covered(args, *, numbers=None, labels=()) -> bool:
     """Never drop part of a question silently. A batch command stops, a person can agree."""
     words = unused(args.task, args.question or "", numbers=numbers, labels=labels)
     if not words:
@@ -177,7 +177,7 @@ def _depth(args, catalog: Catalog) -> int:
         if not _answers(args, {"empty": prompt}):
             return 3
     if (depth_conflict(args.question or "", request, args.empty)
-            or not _covered(args, numbers=[request.threshold])):
+            or not _covered(args, numbers={"threshold": request.threshold})):
         all_missing = args.empty or ("0.00%" if request.missing == "ignore" else "100.00%")
         return _clarify("low-depth", f"Selected FORMAT/DP < {request.threshold} reads. Missing DP in count = "
                         f"{request.missing}. Denominator = {request.denominator}. "
@@ -196,7 +196,7 @@ def _depth(args, catalog: Catalog) -> int:
 
 def _queue(args, catalog: Catalog, request, empty=None):
     if catalog.moved:
-        print("SNPs_buddy main has newer commits. Update the reviewed catalog before requesting a change. "
+        print("SNPs_buddy main differs from the reviewed revision. Align them before requesting a change. "
               "No change request was prepared.")
         return
     gap = Gap.confirm(catalog, request, empty=empty)
@@ -267,7 +267,7 @@ def _lookup(args) -> Catalog:
     if args.timings:
         print(f"Catalog lookup took {perf_counter() - start:.3f} s.", file=sys.stderr)
     if catalog.moved:
-        print("SNPs_buddy main has newer commits than the reviewed catalog. Unchanged scripts stay available.")
+        print("SNPs_buddy main differs from the reviewed revision. Pull it, or review newer commits. Unchanged scripts stay available.")
         if catalog.added:
             print("Not reviewed yet — " + ", ".join(catalog.added))
     return catalog
@@ -334,7 +334,7 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
             return 3
         args.task = task
     if SCRIPTS[task] in (*catalog.changed, *catalog.added):
-        raise ScriptChanged(f"{SCRIPTS[task]} or its environment changed on main since the review. "
+        raise ScriptChanged(f"{SCRIPTS[task]} or its environment differs on main from the reviewed version. "
                             "Check it and update the catalog first.")
     if task == "carriers":
         if args.empty is not None or any(getattr(args, key) is not None
@@ -354,7 +354,7 @@ def ask(args, catalog: Catalog, *, session_ask=None, previous=None) -> int:
     if args.header not in ("yes", "no"):
         raise ValueError("Choose yes or no for the manifest header.")
     if (cohort_conflict(args.question or "", args.min_dp, args.sample_column, args.header == "yes")
-            or not _covered(args, numbers=[args.min_dp, args.sample_column],
+            or not _covered(args, numbers={"min_dp": args.min_dp, "sample_column": args.sample_column},
                             labels=[item.partition("=")[0] for item in args.cohort])):
         depth = f"FORMAT/DP >= {args.min_dp} reads" if args.min_dp else "no depth filter"
         return _clarify("cohort-af", f"Complete GT calls, {depth}, no FILTER check. "
