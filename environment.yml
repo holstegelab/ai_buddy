@@ -1,7 +1,17 @@
+# Everything ai_buddy needs: the assistant, local Llama on a CPU and the Claude client.
+# Analysis tools stay in the SNPs_buddy environment. Their pinned versions conflict with Llama's.
 name: ai_buddy
 channels:
   - conda-forge
+  - nodefaults
 dependencies:
-  - python>=3.10
+  - python=3.11
   - pyyaml>=6
   - git>=2.30
+  - jinja2>=3.1
+  - llama-cpp-python>=0.3.28,<0.4
+  - llama.cpp=*=cpu*
+  - pip
+  - pip:
+      - anthropic==2.14.0
+      - httpx2==2.16.2

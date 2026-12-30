@@ -1,4 +1,4 @@
-"""Optional writer-environment check with the real SDK and no outbound connections."""
+"""Optional check with the real SDK and no outbound connections."""
 
 import json
 import os

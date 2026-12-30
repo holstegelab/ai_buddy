@@ -92,11 +92,10 @@ Never retry automatically. A timed-out call may still be charged.
 
 ## Hosted generation
 
-Only the authorized dispatcher needs the [writer environment](../environment-writer.yml).
+The [`ai_buddy` environment](../environment.yml) includes the Claude client. Check it with
 
 ```bash
-conda env create -f environment-writer.yml
-conda activate ai_buddy_writer
+conda activate ai_buddy
 python -m unittest tests.check_writer_sdk
 ```
 

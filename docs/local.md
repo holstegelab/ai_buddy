@@ -2,13 +2,20 @@
 
 ## Environments
 
-| Purpose | What you need |
+Create one environment. It covers the assistant, local Llama on a CPU and the
+Claude client. Git and Python come with it.
+
+```bash
+conda env create -f environment.yml
+conda activate ai_buddy
+```
+
+Two things stay separate.
+
+| Separate | Why |
 |---|---|
-| Prepare commands | [environment.yml](../environment.yml) (Python 3.10+, PyYAML 6+, Git 2.30+) and a local SNPs_buddy checkout |
-| Use local Llama | [environment-cpu.yml](../environment-cpu.yml), a GGUF model and Linux bubblewrap with user namespaces |
-| Run the cohort command | Python 3.10+. The assistant environment is enough. |
-| Run the low-depth workflow | Snakemake 7, bcftools 1.17 and `awk` from the [SNPs_buddy environment](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/envs/snp_buddies.yaml), `snp_buddies_env` |
-| Operate the Claude writer | [environment-writer.yml](../environment-writer.yml). See [hosted generation](handoff.md#hosted-generation). |
+| `snp_buddies_env`, to run the low-depth or carrier commands yourself | [SNPs_buddy](https://github.com/holstegelab/SNPs_buddy/blob/5994c98a35251e3d7987499c5bf10f7fd31709e8/envs/snp_buddies.yaml) pins bcftools 1.17 and Snakemake 7. Conda cannot install those together with Llama. You only need it to run an analysis. |
+| `../llama/conda-env`, for Llama on a GPU | It holds the CUDA build. `--llama gpu` finds it, so you never activate it. |
 
 A solver dry run on 30 December 2026 could resolve `snp_buddies_env` for Linux,
 but nobody has installed and tested it as a whole. If setup fails, check its two
@@ -103,8 +110,6 @@ python -m ai_buddy ask --task cohort-af --vcf '/example/demo.vcf' \
 
 Replace the example paths before using the displayed command. The
 assistant checks path syntax without opening the VCF or manifests.
-If you installed only the Llama launcher, use `conda activate ai_buddy_cpu`
-for the printed `conda activate ai_buddy` step.
 Start in a writable directory. The printed setup exports the reviewed
 script into a new directory to avoid overwriting `cohort_af.tsv`.
 
@@ -222,13 +227,9 @@ The key alone cannot retrieve the file.
 
 ## Optional local Llama
 
-`--session` keeps the model loaded across follow-up questions. The
-[CPU environment](../environment-cpu.yml) can launch either mode. Create it
-once. Model files and the GPU runtime are separate.
-
-```bash
-conda env create -f environment-cpu.yml
-```
+`--session` keeps the model loaded across follow-up questions. The `ai_buddy`
+environment starts either mode. You also need a GGUF model and Linux
+bubblewrap with user namespaces.
 
 Run Llama on a compute node. The examples ask for two hours and 16 GB of host
 RAM. Check availability with `sinfo`.
@@ -245,7 +246,7 @@ srun --partition=normal --nodes=1 --ntasks=1 --cpus-per-task=8 --mem=16G \
 In the allocated shell, run
 
 ```bash
-conda activate ai_buddy_cpu
+conda activate ai_buddy
 python -m ai_buddy ask --llama cpu --session --timings \
   --threads "${SLURM_CPUS_PER_TASK:-8}" --timeout 300
 ```
@@ -262,7 +263,7 @@ srun --partition=gpu_a100_22c --gpus=a100:1 --nodes=1 --ntasks=1 \
 In the allocated shell, run
 
 ```bash
-conda activate ai_buddy_cpu
+conda activate ai_buddy
 python -m ai_buddy ask --llama gpu --session --timings \
   --threads "${SLURM_CPUS_PER_TASK:-4}" --timeout 300 --gpu-layers -1
 ```
