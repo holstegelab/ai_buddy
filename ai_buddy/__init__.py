@@ -1,1 +1,1 @@
-"""Local, display-only guidance for reviewed SNPs_buddy analyses."""
+"""Local, display-only guidance for the analyses in SNPs_buddy."""

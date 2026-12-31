@@ -1,19 +1,13 @@
-"""One local dispatcher database. No credentials, paths, prompts or raw logs."""
+"""One private spending ledger per user. No credentials, paths, prompts or raw logs."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
-import hashlib
-import json
 import logging
 from pathlib import Path
 import re
 import sqlite3
-
-from .catalog import Catalog
-from .carriers import CarrierRequest
-from .pilot import DepthRequest
 
 
 # Integer millionths keep SQLite sums exact. External money values are Decimal.
@@ -59,67 +53,6 @@ class Rates:
 
 
 @dataclass(frozen=True)
-class Gap:
-    revision: str
-    request: DepthRequest | CarrierRequest
-    empty: str | None
-
-    @classmethod
-    def confirm(cls, catalog: Catalog, request: DepthRequest | CarrierRequest, *, empty: str | None = None):
-        """Called only after explicit scope confirmation and a successful lookup."""
-        differences = (request.differences(catalog, empty=empty) if isinstance(request, DepthRequest)
-                       else request.differences(catalog))
-        if not differences:
-            raise ValueError("Reuse the reviewed command. No coding request is needed.")
-        return cls(catalog.revision, request, empty)
-
-    def __post_init__(self):
-        if not re.fullmatch("[0-9a-f]{40}", self.revision):
-            raise ValueError("Require a reviewed base commit.")
-        if type(self.request) is CarrierRequest:
-            if self.empty is not None:
-                raise ValueError("Carrier counts have no percentage denominator.")
-            return
-        if type(self.request) is not DepthRequest:
-            raise ValueError("Unsupported request.")
-        if self.request == DepthRequest(10, "ignore", "all"):
-            raise ValueError("Reuse the reviewed workflow. No coding request is needed.")
-        if self.request.denominator == "observed":
-            if self.empty not in ("NA", "skip", "zero"):
-                raise ValueError("Confirm the all-missing policy first (NA, skip or zero).")
-        elif self.empty is not None:
-            raise ValueError("The all-sample denominator does not need an empty-site policy.")
-
-    def spec(self) -> dict:
-        """A closed, path-free specification. Never include a user's question."""
-        if isinstance(self.request, CarrierRequest):
-            return {"base": self.revision, **self.request.spec()}
-        return {"task": "low-depth", "base": self.revision, "input": "multi-sample VCF",
-                "unit": "one row per record", "scope": "whole", "filters": "none",
-                "field": "FORMAT/DP", "comparison": "<", "threshold": self.request.threshold,
-                "missing": self.request.missing, "denominator": self.request.denominator,
-                "empty": self.empty, "output": "CHROM POS count percentage (2 decimals)"}
-
-    @property
-    def biology(self) -> str:
-        # The matching key changes on rebase, the billing record must not.
-        data = self.spec()
-        del data["base"]
-        return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-
-    @property
-    def key(self) -> str:
-        # Fixed scope is part of the key. Neither filenames nor the current
-        # month, branch, correction number or costs identify a biological task.
-        if isinstance(self.request, CarrierRequest):
-            return hashlib.sha256(json.dumps(self.spec(), sort_keys=True).encode()).hexdigest()
-        fields = ["VCF", "whole", "per-record", "FORMAT/DP", "<", self.request.threshold,
-                  self.request.missing, self.request.denominator, self.empty,
-                  "count+percentage-2dp-tsv", self.revision]
-        return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-
-
-@dataclass(frozen=True)
 class Decision:
     status: str
     request_id: str
@@ -134,10 +67,6 @@ CREATE TABLE IF NOT EXISTS months (
 CREATE TABLE IF NOT EXISTS requests (
     request_id TEXT PRIMARY KEY, approved INTEGER NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS bindings (
-    match_key TEXT PRIMARY KEY, biology TEXT NOT NULL, request_id TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS by_biology ON bindings(biology);
 CREATE TABLE IF NOT EXISTS approvals (
     request_id TEXT NOT NULL, recorded TEXT NOT NULL, amount INTEGER NOT NULL
 );
@@ -148,7 +77,7 @@ CREATE TABLE IF NOT EXISTS calls (
     cap INTEGER NOT NULL, margin INTEGER NOT NULL,
     outcome TEXT NOT NULL DEFAULT 'pending',
     estimated INTEGER, billed INTEGER, input_tokens INTEGER, output_tokens INTEGER,
-    match_key TEXT, input_rate INTEGER, output_rate INTEGER, estimated_input INTEGER,
+    input_rate INTEGER, output_rate INTEGER, estimated_input INTEGER,
     max_tokens INTEGER, correction_of INTEGER, returned_model TEXT,
     cache_read INTEGER, cache_created INTEGER
 );
@@ -172,7 +101,7 @@ def _warn_overage(call_id: int, kind: str, amount: int, reserved: int):
 
 
 class Ledger:
-    """Use one database on the dispatcher's private local disk, never on a shared mount."""
+    """Every call for one request ID adds to the same total. Keep the database in a private folder."""
 
     def __init__(self, path: Path, clock=_utcnow):
         self.path = path
@@ -181,9 +110,6 @@ class Ledger:
             raise ValueError("Use a private local ledger directory with permissions 0700.")
         with self._connect() as db:
             db.executescript(_SCHEMA)
-            if db.execute("SELECT 1 FROM calls WHERE request_id NOT IN "
-                          "(SELECT request_id FROM bindings) LIMIT 1").fetchone():
-                raise ValueError("This ledger holds charges without a recorded request. Resolve them before spending.")
 
     @contextmanager
     def _connect(self):
@@ -196,13 +122,15 @@ class Ledger:
         finally:
             db.close()
 
-    def set_month(self, month: str, *, allowance: Decimal, other: Decimal):
-        """Trusted billing input. Other spend excludes every call tracked here."""
+    def set_month(self, month: str, *, allowance: Decimal, other: Decimal | None = None):
+        """Trusted billing input. Other spend excludes every call tracked here. None keeps the recorded value."""
         if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
             raise ValueError("Use a UTC billing month YYYY-MM.")
         with self._connect() as db:
-            db.execute("INSERT OR REPLACE INTO months VALUES (?,?,?)",
-                       (month, min(_units(allowance), LAB_LIMIT), _units(other)))
+            db.execute("INSERT INTO months VALUES (:month, :allowance, COALESCE(:other, 0)) "
+                       "ON CONFLICT(month) DO UPDATE SET allowance=:allowance, other=COALESCE(:other, other)",
+                       {"month": month, "allowance": min(_units(allowance), LAB_LIMIT),
+                        "other": None if other is None else _units(other)})
 
     def record_approval(self, request_id: str, total: Decimal):
         """Trusted operator input from a bioinformatician. Zero revokes approval."""
@@ -216,28 +144,9 @@ class Ledger:
             db.execute("INSERT INTO approvals VALUES (?,?,?)",
                        (request_id, self.clock().astimezone(timezone.utc).isoformat(), amount))
 
-    @staticmethod
-    def _bind(db, gap: Gap) -> str:
-        # Only the canonical biological specification can link a new base to a
-        # previous request. Neither applicants nor models supply a billing ID.
-        row = db.execute("SELECT request_id FROM bindings WHERE biology=? LIMIT 1",
-                         (gap.biology,)).fetchone()
-        key = row[0] if row else gap.key
-        db.execute("INSERT OR IGNORE INTO requests(request_id) VALUES (?)", (key,))
-        db.execute("INSERT OR IGNORE INTO bindings VALUES (?,?,?)", (gap.key, gap.biology, key))
-        return key
-
-    def identify(self, gap: Gap) -> str:
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            key = self._bind(db, gap)
-            return key
-
-    def preflight(self, gap: Gap, correction_of: int | None = None) -> Decision:
+    def preflight(self, key: str, correction_of: int | None = None) -> Decision:
         """Check reuse and unavailable funds before contacting the token counter."""
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            key = self._bind(db, gap)
             reason = self._prior(db, key, correction_of)
             if reason:
                 return Decision(reason, key)
@@ -252,8 +161,7 @@ class Ledger:
         # A nonempty generation reported at zero tokens needs a final bill first.
         if db.execute(
             "SELECT 1 FROM calls WHERE request_id=? AND billed IS NULL AND "
-            "(estimated IS NULL OR (input_rate IS NOT NULL AND "
-            "(COALESCE(input_tokens, 0) = 0 OR COALESCE(output_tokens, 0) = 0))) LIMIT 1",
+            "(estimated IS NULL OR COALESCE(input_tokens, 0) = 0 OR COALESCE(output_tokens, 0) = 0) LIMIT 1",
             (key,)).fetchone():
             return "held"
         if correction_of is None:
@@ -278,29 +186,20 @@ class Ledger:
                           (month,)).fetchone()[0]
         return funds[0] - used
 
-    def reserve(self, gap: Gap, *, cap: Decimal | None = None, margin: Decimal | None,
-                correction_of: int | None = None, rates: Rates | None = None,
-                estimated_input: int | None = None, max_tokens: int | None = None) -> Decision:
-        """Generation uses rated tokens. A flat cap is for offline accounting tests."""
+    def reserve(self, key: str, *, rates: Rates, estimated_input: int, max_tokens: int,
+                margin: Decimal, correction_of: int | None = None) -> Decision:
+        """Hold the highest possible price of one call before it is sent."""
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock().astimezone(timezone.utc)
             month = now.strftime("%Y-%m")
-            key = self._bind(db, gap)
+            db.execute("INSERT OR IGNORE INTO requests(request_id) VALUES (?)", (key,))
             reason = self._prior(db, key, correction_of)
             if reason:
                 return Decision(reason, key)
-            if rates is not None:
-                if not estimated_input or not max_tokens:
-                    return Decision("estimate_missing", key)
-                cap = rates.price(estimated_input, max_tokens)
-            elif estimated_input is not None or max_tokens is not None:
-                return Decision("rates_missing", key)
-            if cap is None or margin is None:
-                return Decision("estimate_missing", key)
-            maximum, extra = _units(cap), _units(margin)
-            if maximum == 0 or extra == 0:
-                return Decision("estimate_missing", key)
+            maximum, extra = _units(rates.price(estimated_input, max_tokens)), _units(margin)
+            if not (estimated_input and max_tokens and extra):
+                raise ValueError("Estimate the input, output and margin of a call first.")
             spent = db.execute(f"SELECT COALESCE(SUM({_COMMITTED}), 0) FROM calls WHERE request_id=?",
                                (key,)).fetchone()[0]
             projected = spent + maximum + extra
@@ -316,18 +215,16 @@ class Ledger:
             if maximum + extra > left:
                 return Decision("monthly_limit", key, usd)
             row = db.execute(
-                "INSERT INTO calls(request_id,created,month,model,cap,margin,match_key,"
+                "INSERT INTO calls(request_id,created,month,model,cap,margin,"
                 "input_rate,output_rate,estimated_input,max_tokens,correction_of) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (key, now.isoformat(), month, rates.model if rates else "offline-estimate",
-                 maximum, extra, gap.key, _units(rates.input_usd) if rates else None,
-                 _units(rates.output_usd) if rates else None, estimated_input, max_tokens, correction_of))
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (key, now.isoformat(), month, rates.model, maximum, extra, _units(rates.input_usd),
+                 _units(rates.output_usd), estimated_input, max_tokens, correction_of))
             return Decision("reserved", key, usd, row.lastrowid)
 
-    def finish(self, call_id: int, *, outcome: str, cost: Decimal | None = None,
-               input_tokens: int | None = None, output_tokens: int | None = None,
-               returned_model: str | None = None, cache_read: int | None = None,
-               cache_created: int | None = None, usage_complete: bool = True):
+    def finish(self, call_id: int, *, outcome: str, input_tokens: int | None = None,
+               output_tokens: int | None = None, returned_model: str | None = None,
+               cache_read: int | None = None, cache_created: int | None = None, usage_complete: bool = True):
         """Record evidence and estimates without releasing the original reservation."""
         if type(call_id) is not int or call_id < 1:
             raise ValueError("Invalid call ID.")
@@ -338,20 +235,16 @@ class Ledger:
         for count in (input_tokens, output_tokens, cache_read, cache_created):
             if count is not None and (type(count) is not int or not 0 <= count <= 1_000_000_000):
                 raise ValueError("Token counts must be non-negative integers.")
-        estimate = None if cost is None or outcome in ("timeout", "interrupted") else _units(cost)
+        estimate = None
         with self._connect() as db:
             reserved = db.execute("SELECT model,input_rate,output_rate,cap+margin AS total FROM calls WHERE id=?",
                                   (call_id,)).fetchone()
-            if reserved and reserved["input_rate"] is not None:
-                # A rated call is always settled from the locked rates, never a
-                # caller-supplied cost. Unknown model or cache fees require billing.
-                estimate = None
-                if (usage_complete is True and returned_model == reserved["model"]
-                        and not cache_read and not cache_created
-                        and input_tokens and output_tokens
-                        and outcome not in ("timeout", "interrupted")):
-                    rates = Rates(returned_model, _usd(reserved["input_rate"]), _usd(reserved["output_rate"]))
-                    estimate = _units(rates.price(input_tokens, output_tokens))
+            # Settle from the locked rates. An unknown model or cache fees need the final bill.
+            if (reserved and usage_complete is True and returned_model == reserved["model"]
+                    and not cache_read and not cache_created and input_tokens and output_tokens
+                    and outcome not in ("timeout", "interrupted")):
+                rates = Rates(returned_model, _usd(reserved["input_rate"]), _usd(reserved["output_rate"]))
+                estimate = _units(rates.price(input_tokens, output_tokens))
             result = db.execute(
                 "UPDATE calls SET outcome=?, estimated=?, input_tokens=?, output_tokens=?, "
                 "returned_model=?, cache_read=?, cache_created=? "

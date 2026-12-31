@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import re
 import resource
 import subprocess
 import sys
@@ -48,9 +47,6 @@ def _check_group():
 
 
 def _run(args):
-    # Use this interpreter for version checks and every subsequent command.
-    if args[0] == "snakemake":
-        args = [sys.executable, "-I", "-B", "-m", *args]
     original = set(Path("/proc").glob("[0-9]*"))
     with tempfile.TemporaryFile(dir="/tmp") as log:
         with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT) as child:
@@ -72,46 +68,17 @@ def _run(args):
         return child.returncode, log.read(8192).decode("utf-8", "replace")
 
 
-def _versions(depth):
-    def probe(*args):
-        status, text = _run(args)
-        if status:
-            raise ValueError("version probe failed")
-        return text
-
-    def version(pattern, text):
-        match = re.search(pattern, text, re.MULTILINE)
-        if not match:
-            raise ValueError("unrecognized version")
-        return match[1]
-
-    tools = probe("bcftools", "--version")
-    result = {"python": ".".join(map(str, sys.version_info[:3])),
-              "bcftools": version(r"^bcftools ([0-9.]+)$", tools),
-              "htslib": version(r"^Using htslib ([0-9.]+)$", tools)}
-    if depth:
-        result["snakemake"] = version(r"^([0-9.]+)$", probe("snakemake", "--version"))
-        result["awk"] = version(r"^((?:mawk|GNU Awk) [0-9.]+)\b", probe("awk", "-W", "version"))
-    return result
-
-
-def _check(output, mode, *args):
+def _check(output, *args):
     table = Path(output)
     original = set(Path(".").iterdir())
-    if mode == "existing":
-        table.write_bytes(b"keep existing table\n")
-        before = table.stat()
     status, log = _run(args)
-    if args[0] != "snakemake" and set(Path(".").iterdir()) - original - {table}:
+    if set(Path(".").iterdir()) - original - {table}:
         raise ValueError("unexpected files")
     result = None
     if os.path.lexists(table):
         if table.is_symlink() or not table.is_file() or table.stat().st_size > 1024:
             raise ValueError("unexpected output")
         result = table.read_bytes().decode("ascii")
-    if mode == "existing" and (result != "keep existing table\n" or
-                               table.stat().st_ctime_ns != before.st_ctime_ns):
-        raise ValueError("existing table changed")
     return {"status": status, "log": log, "table": result}
 
 
@@ -120,8 +87,4 @@ if __name__ == "__main__":
             or not os.statvfs(__file__).f_flag & os.ST_RDONLY):
         sys.exit("This helper runs only inside the synthetic sandbox.")
     _limits()
-    if sys.argv[1] == "versions":
-        reply = _versions(sys.argv[2] == "depth")
-    else:
-        reply = _check(*sys.argv[1:])
-    print(json.dumps(reply))
+    print(json.dumps(_check(*sys.argv[1:])))
