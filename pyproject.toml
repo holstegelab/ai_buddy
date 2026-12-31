@@ -1,0 +1,19 @@
+# Gives the short command ai_buddy. Install with pip install -e . so that the SNPs_buddy folder next to this one is found.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai_buddy"
+version = "1.0"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6"]
+
+[project.scripts]
+ai_buddy = "ai_buddy.__main__:main"
+
+[tool.setuptools]
+packages = ["ai_buddy"]
+
+[tool.setuptools.package-data]
+ai_buddy = ["skills/*.md", "skills/LICENSE-*"]

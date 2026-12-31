@@ -1,0 +1,5 @@
+chrom	region_start	region_end	region	variant_records
+chr1	100	200	region_a	4
+chr1	200	300	region_b	3
+chr2	0	50	region_c	2
+chr2	500	600	region_d	0

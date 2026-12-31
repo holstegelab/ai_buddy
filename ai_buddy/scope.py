@@ -1,4 +1,4 @@
-"""Flag clear conflicts with the three supported calculations. Never derive settings from prose."""
+"""Flag clear conflicts with the two guided calculations. Never derive settings from prose."""
 
 import re
 
@@ -7,23 +7,22 @@ from .pilot import DepthRequest
 
 # Words that never change what a supported calculation does. Anything else in a
 # question is reported back, because a list of unsupported conditions is never
-# complete. Leave out words such as "not", "without", "exclude" and "both".
+# complete. Leave out words such as "not", "without", "exclude", "only" and "both".
 _COMMON = """
-a about across again an analysis and any are as at be by calculate can change compute could count counts
-counting do does each every file find for from genetic get give have help how i if in instead is it jobs
-know many me multi my need now number of on or our per please position positions record records report row
-rows run s sample samples script show site sites submit summarize summary table tell that the then there
-this to tsv us variant variants vcf want we what where which whole with within would you your
+a about across again am an analysis and any are as at be been by calculate can change compute could count counts
+counting data dataset did do does each every file files find for from genetic get give has have hello help hi how i
+if in instead is it its jobs know let like look looking make many me multi my need now number of on or our
+per please position positions question record records report row rows run s sample samples script see show site
+sites some submit summarize summary table tell thank thanks that the their them then there these this those to
+tsv us variant variants vcf want was we were what where which whole will with within wonder would you your
+exome exomes genome genomes sequencing wes wgs
 """
 _WORDS = {
     "low-depth": """
-        below calls check coverage covered cut cutoff denominator depth depths divide divided
-        dividing dp fall fewer format fraction gives had has individuals less loci locus low lower
-        numerator percent percentage percentages poorly proportion read reads return sequencing
+        bad below calls check coverage covered cut cutoff denominator depth depths divide divided
+        dividing dp fall fewer format fraction gives had individuals insufficient less little loci locus low lower
+        numerator percent percentage percentages poor poorly proportion read reads return shallow
         should strictly than threshold treat treating under use using value values when""",
-    "carriers": """
-        allele alleles alternate alt calls carrier carriers carry carrying distinct diploid genotype
-        genotypes gt individuals once people persons phased subjects table together unphased""",
     "cohort-af": """
         af all allele alleles allelic alternate alt between case cases cohort cohorts column compare
         compared comparing association comparison control controls depth differ difference differences
@@ -38,7 +37,6 @@ _THING = (r"(?:(?:low|poorly|covered|coverage|depth|dp)[ -])*(?:samples?|individ
 _END = (r"(?!\d|[.,]\d)(?!(?: ?x\b| reads?\b)?\s*(?:%|percent|of\b|or\b|and (?:below|under|above)|" + _THING + r"))"
         r"(?: ?x\b| reads?\b)?")
 _DP = r"(?: (?:format/)?(?:dp|depths?|data|values?|samples?|genotypes?|calls?|gts?))*"
-_GT = r"(?: (?:data|values?|genotypes?|calls?|gts?))*"
 
 
 def _depth_phrases(request: DepthRequest, empty: str | None) -> list[str]:
@@ -78,15 +76,6 @@ def _depth_phrases(request: DepthRequest, empty: str | None) -> list[str]:
     return phrases
 
 
-_CARRIER_PHRASES = [
-    r"\b(?:heterozygous and homozygous|homozygous and heterozygous)\b",
-    r"\bincluding (?:heterozygotes and homozygotes|homozygotes and heterozygotes)\b",
-    r"\bhomozygotes count(?:ed)? once\b", r"\bat least one (?=alternate|alt)",
-    r"\b(?:exclud(?:e|ing)|ignor(?:e|ing)|without) (?:the |any )?(?:missing (?:and|or) )?"
-    rf"(?:missing|partial(?:ly missing)?){_GT}\b",
-    rf"\bmissing{_GT} (?:is |are )?(?:ignored|excluded)\b"]
-
-
 def _cohort_phrases(min_dp: int, sample_column: int, header: bool) -> list[str]:
     phrases = [r"\bboth (?:cohorts|groups)\b",
                rf"(?:\b(?:at least|min(?:imum)?(?: of)?)|>=|≥) ?{min_dp} ?(?:x|reads|dp|depth)\b",
@@ -123,12 +112,11 @@ def unused(task: str, question: str, *, applied=(), labels=()) -> list[str]:
     return list(dict.fromkeys(token for token in _tokens(text) if token not in known))
 
 
-def unused_depth(question: str, request: DepthRequest, empty: str | None) -> list[str]:
-    return unused("low-depth", question, applied=[_NO_DP, *_depth_phrases(request, empty)])
-
-
-def unused_carriers(question: str) -> list[str]:
-    return unused("carriers", question, applied=[_NO_DP, *_CARRIER_PHRASES])
+def unused_depth(question: str, request: DepthRequest, empty: str | None, *, region=False) -> list[str]:
+    applied = [_NO_DP, *_depth_phrases(request, empty)]
+    if region:
+        applied.append(r"\b(?:bed(?: file)?|regions?)\b")
+    return unused("low-depth", question, applied=applied)
 
 
 def unused_cohort(question: str, min_dp: int, sample_column: int, header: bool, labels) -> list[str]:
@@ -157,13 +145,6 @@ def depth_conflict(question: str, request: DepthRequest) -> bool:
                      r"|\b(?:percent(?:ages?)?|proportion|fraction) (?:below|under|less than|<)", text)
         or re.search(r"<\s*=|=\s*<|≤|>|≥|\b(?:or less|or fewer|or lower|or below|not (?:below|under|less|fewer|lower))\b",
                      text))
-
-
-def carrier_conflict(question: str) -> bool:
-    return bool(re.search(r"\b(?:(?:per|each|every)[ -](?:sample|individual|person|genotype)"
-                          r"|(?:which|list|show)(?: the)? (?:samples|individuals|people|carriers)"
-                          r"|count(?:ing)? (?:missing|partial)|count alternate alleles"
-                          r"|across all (?:variants|sites))\b", " ".join(question.casefold().split())))
 
 
 def cohort_conflict(question: str, min_dp: int, sample_column: int, header: bool) -> bool:

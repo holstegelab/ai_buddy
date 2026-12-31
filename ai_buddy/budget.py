@@ -1,4 +1,4 @@
-"""One private spending ledger per user. No credentials, paths, prompts or raw logs."""
+"""Private request history and a shared monthly balance with anonymous reservations."""
 
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,6 +8,7 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
+from uuid import uuid4
 
 
 # Integer millionths keep SQLite sums exact. External money values are Decimal.
@@ -83,6 +84,9 @@ CREATE TABLE IF NOT EXISTS calls (
 );
 CREATE INDEX IF NOT EXISTS by_request ON calls(request_id);
 CREATE INDEX IF NOT EXISTS by_month ON calls(month);
+CREATE TABLE IF NOT EXISTS lab_links (
+    call_id INTEGER PRIMARY KEY REFERENCES calls(id), token TEXT UNIQUE NOT NULL
+);
 """
 # An estimate can increase a hold. Only a confirmed bill can release it.
 # Use the same expression for the request, UTC month and operator history.
@@ -91,6 +95,23 @@ _COMMITTED = "COALESCE(billed, MAX(cap + margin, COALESCE(estimated, 0)))"
 
 def _utcnow():
     return datetime.now(timezone.utc)
+
+
+def open_lab_month(path: Path, month: str, *, available: Decimal):
+    """Operator setup only. Record the verified budget left after outside charges and holds, once per UTC month."""
+    if not path.is_absolute():
+        raise ValueError("Give the absolute path of the shared lab ledger.")
+    if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month) or _units(available) > LAB_LIMIT:
+        raise ValueError("Give a UTC month YYYY-MM and a verified balance of at most $100.")
+    db = sqlite3.connect(path)
+    try:
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS balances (month TEXT PRIMARY KEY, available INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS holds (token TEXT PRIMARY KEY, month TEXT NOT NULL, "
+                       "amount INTEGER NOT NULL CHECK(amount >= 0))")
+            db.execute("INSERT INTO balances VALUES (?, ?)", (month, _units(available)))
+    finally:
+        db.close()
 
 
 def _warn_overage(call_id: int, kind: str, amount: int, reserved: int):
@@ -103,8 +124,9 @@ def _warn_overage(call_id: int, kind: str, amount: int, reserved: int):
 class Ledger:
     """Every call for one request ID adds to the same total. Keep the database in a private folder."""
 
-    def __init__(self, path: Path, clock=_utcnow):
+    def __init__(self, path: Path, clock=_utcnow, *, shared: Path | None = None):
         self.path = path
+        self.shared = shared
         self.clock = clock
         if path.parent.stat().st_mode & 0o077 or path.is_symlink():
             raise ValueError("Use a private local ledger directory with permissions 0700.")
@@ -112,11 +134,17 @@ class Ledger:
             db.executescript(_SCHEMA)
 
     @contextmanager
-    def _connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
+    def _connect(self, *, balances=False):
+        db = sqlite3.connect(self.path.absolute().as_uri(), uri=True, timeout=10)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
+            if balances and self.shared is not None:
+                # Never create a missing lab ledger. Both files need rollback journals for atomic commit.
+                db.execute("ATTACH DATABASE ? AS lab", (self.shared.as_uri() + "?mode=rw",))
+                for schema in ("main", "lab"):
+                    if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] not in ("delete", "truncate", "persist"):
+                        raise ValueError("The spending ledgers require SQLite rollback journals.")
             with db:
                 yield db
         finally:
@@ -133,20 +161,23 @@ class Ledger:
                         "other": None if other is None else _units(other)})
 
     def record_approval(self, request_id: str, total: Decimal):
-        """Trusted operator input from a bioinformatician. Zero revokes approval."""
+        """After a bioinformatician agreed. The start of a request ID is enough. Zero revokes approval."""
         amount = _units(total)
         if amount > LIMIT:
             raise ValueError("Approval cannot exceed $10.")
         with self._connect() as db:
-            if not db.execute("UPDATE requests SET approved=? WHERE request_id=?",
-                              (amount, request_id)).rowcount:
-                raise ValueError("Unknown request.")
+            found = db.execute("SELECT request_id FROM requests WHERE request_id=?1 OR length(?1) >= 8 AND "
+                               "substr(request_id, 1, length(?1))=?1 ORDER BY request_id!=?1", (request_id,)).fetchall()
+            if not found or len(found) > 1 and found[0][0] != request_id:
+                raise ValueError("Unknown request. Give the 8 characters that ai_buddy costs shows.")
+            request_id = found[0][0]
+            db.execute("UPDATE requests SET approved=? WHERE request_id=?", (amount, request_id))
             db.execute("INSERT INTO approvals VALUES (?,?,?)",
                        (request_id, self.clock().astimezone(timezone.utc).isoformat(), amount))
 
     def preflight(self, key: str, correction_of: int | None = None) -> Decision:
         """Check reuse and unavailable funds before contacting the token counter."""
-        with self._connect() as db:
+        with self._connect(balances=True) as db:
             reason = self._prior(db, key, correction_of)
             if reason:
                 return Decision(reason, key)
@@ -175,8 +206,7 @@ class Ledger:
             return "stale_correction"
         return None
 
-    @staticmethod
-    def _remaining(db, month):
+    def _remaining(self, db, month):
         # Clamp on read too, in case a stored allowance is higher.
         funds = db.execute("SELECT MIN(allowance,?)-other FROM months WHERE month=?",
                            (LAB_LIMIT, month)).fetchone()
@@ -184,12 +214,19 @@ class Ledger:
             return None
         used = db.execute(f"SELECT COALESCE(SUM({_COMMITTED}), 0) FROM calls WHERE month=?",
                           (month,)).fetchone()[0]
-        return funds[0] - used
+        left = funds[0] - used
+        if self.shared is None:
+            return left
+        lab = db.execute("SELECT available FROM lab.balances WHERE month=?", (month,)).fetchone()
+        if not lab or type(lab[0]) is not int or not 0 <= lab[0] <= LAB_LIMIT:
+            return None
+        held = db.execute("SELECT COALESCE(SUM(amount),0) FROM lab.holds WHERE month=?", (month,)).fetchone()[0]
+        return min(left, lab[0] - held)
 
     def reserve(self, key: str, *, rates: Rates, estimated_input: int, max_tokens: int,
                 margin: Decimal, correction_of: int | None = None) -> Decision:
         """Hold the highest possible price of one call before it is sent."""
-        with self._connect() as db:
+        with self._connect(balances=True) as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock().astimezone(timezone.utc)
             month = now.strftime("%Y-%m")
@@ -220,7 +257,20 @@ class Ledger:
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (key, now.isoformat(), month, rates.model, maximum, extra, _units(rates.input_usd),
                  _units(rates.output_usd), estimated_input, max_tokens, correction_of))
+            if self.shared is not None:
+                token = uuid4().hex
+                db.execute("INSERT INTO lab.holds VALUES (?,?,?)", (token, month, maximum + extra))
+                db.execute("INSERT INTO lab_links VALUES (?,?)", (row.lastrowid, token))
             return Decision("reserved", key, usd, row.lastrowid)
+
+    def _sync_hold(self, db, call_id):
+        link = db.execute("SELECT token FROM lab_links WHERE call_id=?", (call_id,)).fetchone()
+        if link is None:  # Older calls have only a private entry.
+            return
+        amount = db.execute(f"SELECT {_COMMITTED} FROM calls WHERE id=?", (call_id,)).fetchone()[0]
+        if self.shared is None or not db.execute("UPDATE lab.holds SET amount=? WHERE token=?",
+                                                 (amount, link[0])).rowcount:
+            raise ValueError("Cannot update the shared reservation. Check AI_BUDDY_LAB_LEDGER.")
 
     def finish(self, call_id: int, *, outcome: str, input_tokens: int | None = None,
                output_tokens: int | None = None, returned_model: str | None = None,
@@ -236,7 +286,7 @@ class Ledger:
             if count is not None and (type(count) is not int or not 0 <= count <= 1_000_000_000):
                 raise ValueError("Token counts must be non-negative integers.")
         estimate = None
-        with self._connect() as db:
+        with self._connect(balances=True) as db:
             reserved = db.execute("SELECT model,input_rate,output_rate,cap+margin AS total FROM calls WHERE id=?",
                                   (call_id,)).fetchone()
             # Settle from the locked rates. An unknown model or cache fees need the final bill.
@@ -253,6 +303,7 @@ class Ledger:
                  cache_read, cache_created, call_id))
             if not result.rowcount:
                 raise ValueError("Unknown or already settled call.")
+            self._sync_hold(db, call_id)
         if estimate is not None:
             _warn_overage(call_id, "estimate", estimate, reserved["total"])
 
@@ -261,12 +312,36 @@ class Ledger:
         if type(call_id) is not int or call_id < 1:
             raise ValueError("Invalid call ID.")
         amount = _units(billed)
-        with self._connect() as db:
+        with self._connect(balances=True) as db:
             if not db.execute("UPDATE calls SET billed=? WHERE id=? AND billed IS NULL AND outcome!='pending'",
                               (amount, call_id)).rowcount:
                 raise ValueError("Unknown, still pending or already reconciled call.")
             reserved = db.execute("SELECT cap+margin FROM calls WHERE id=?", (call_id,)).fetchone()[0]
+            self._sync_hold(db, call_id)
         _warn_overage(call_id, "final charge", amount, reserved)
+
+    def overview(self) -> str:
+        """What every request cost, and what the user has to do about a call or a limit."""
+        with self._connect() as db:
+            months = db.execute(f"SELECT c.month, SUM({_COMMITTED}) AS used, MAX(m.allowance) AS allowance FROM calls c "
+                                "LEFT JOIN months m USING (month) GROUP BY c.month ORDER BY c.month").fetchall()
+            requests = db.execute(
+                f"SELECT c.request_id, MIN(c.created) AS first, COUNT(*) AS calls, SUM({_COMMITTED}) AS used, r.approved, "
+                "GROUP_CONCAT(CASE WHEN c.billed IS NULL AND c.outcome != 'pending' THEN c.id END) AS open "
+                "FROM calls c JOIN requests r USING (request_id) GROUP BY c.request_id ORDER BY first").fetchall()
+        lines = [f"{row['month']}  ${_usd(row['used']):.2f}" + (f" of ${_usd(row['allowance']):.2f} for the month"
+                                                               if row["allowance"] is not None else "") for row in months]
+        for row in requests:
+            lines.append(f"Request {row['request_id'][:8]}, {row['first'][:10]}, {row['calls']} calls, ${_usd(row['used']):.2f}"
+                         + (f", allowed up to ${_usd(row['approved']):.2f}" if row["approved"] else ""))
+            for call in (row["open"] or "").split(","):
+                if call:
+                    lines.append(f"  Call {call} has no confirmed cost, so the highest possible price is counted. Look up the "
+                                 f"real amount in the Claude Console and run: ai_buddy costs --charged {call} AMOUNT")
+            if row["used"] > AUTO - SCALE and row["approved"] < LIMIT:
+                lines.append("  This request is close to its limit. If a bioinformatician agrees to more, run: "
+                             f"ai_buddy costs --approve {row['request_id'][:8]} 10")
+        return "\n".join(lines) or "No request was sent to Claude from this account, so nothing was charged."
 
     def history(self, request_id: str) -> list[dict]:
         with self._connect() as db:

@@ -8,6 +8,7 @@ import ast
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from math import log
+import os
 from pathlib import Path
 import re
 from shlex import join, quote, split
@@ -36,7 +37,7 @@ _SYNONYMS = {"coverage": "depth", "covered": "depth", "dp": "depth", "af": "freq
 
 
 NOT_REVIEWED = "NOT REVIEWED. Nobody checked this command. Try a small file first and compare the result with what you expect."
-MORE = "Add --details for job limits, conda setup and how to check the result."
+MORE = "Add --details for what the README says, job limits, conda setup and how to check the result."
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,26 @@ def load_catalog(repo: Path = DEFAULT_REPO) -> Catalog:
     return Catalog(repo, scripts)
 
 
+def sources(repo: Path):
+    """Regular source files at the root and one level below it, excluding hidden and test directories."""
+    for folder in [repo, *(p for p in sorted(repo.iterdir())
+                            if not p.name.startswith((".", "_")) and p.name not in ("test", "tests")
+                            and not p.is_symlink() and p.is_dir())]:
+        for path in sorted(folder.iterdir()):
+            if (path.suffix in (".smk", ".py", ".R", ".sh") or path.name == "Snakefile") and (
+                    not path.name.startswith((".", "_", "test_")) and path.name.isprintable()
+                    and not path.is_symlink() and path.is_file()):
+                yield path
+
+
+def source_text(path: Path) -> str:
+    """Shell and R entries use only their introductory comments. Avoid reading embedded archives."""
+    if path.suffix in (".sh", ".R"):
+        with path.open("rb") as handle:
+            return handle.read(8192).decode("utf-8", errors="replace")
+    return path.read_text(encoding="utf-8")
+
+
 def read(repo: Path) -> dict[str, Script]:
     """Every script in the folder and one level below it. A file that cannot be read is left out."""
     try:
@@ -115,14 +136,14 @@ def read(repo: Path) -> dict[str, Script]:
         readme = ""
     sections = [text for level in (2, 3) for text in re.split(rf"(?m)^(?=#{{2,{level}}} )", readme)]
     scripts, parts = {}, set()
-    paths = [path for pattern in ("*", "*/*") for path in sorted(repo.glob(pattern)) if path.parent == repo or not path.parent.is_symlink()]
+    try:
+        paths = list(sources(repo))
+    except OSError as exc:
+        raise CatalogError(f"There are no scripts accessible in {repo}. Check the folder and permissions.") from exc
     for path in paths:
         name = str(path.relative_to(repo))
-        if (path.suffix not in (".smk", ".py", ".R", ".sh") and path.name != "Snakefile"
-                or re.search(r"(^|/)(\.|_|tests?/|test_)", name) or not path.is_file() or not name.isprintable()):
-            continue
         try:
-            code = path.read_text(encoding="utf-8")
+            code = source_text(path)
             script = (_workflow(repo, path, code) if path.suffix == ".smk" or path.name == "Snakefile"
                       else _program(path, code))
         except (OSError, UnicodeError, SyntaxError, ValueError, RecursionError):
@@ -519,7 +540,8 @@ def rank(scripts: dict[str, Script], question: str, *, strong=False) -> list[tup
                 score += weight * log(1 + len(texts) / share)
                 main, hits = main + (weight == 3), hits + 1
         if hits and _gene(script, question):
-            score += 4
+            # A usable gene symbol counts like a unique title word as the folder grows.
+            score += 3 * log(1 + len(texts))
         if main > 1 or not strong and hits and (main or hits > 1):
             result.append((round(score, 3), name))
     return sorted(result, key=lambda item: (-item[0], item[1]))
@@ -599,7 +621,12 @@ def check(script: Script, option: Option, value: str) -> str:
             raise ValueError(f"{option.name} has to be a {'whole ' * (option.kind == 'int')}number.") from None
     if option.kind == "switch" and value not in ("yes", "no"):
         raise ValueError(f"Answer yes or no for {option.name}.")
-    label, equals, file = value.rpartition("=")
+    if option.kind == "output" and value.startswith("~"):
+        try:
+            value = str(Path(value).expanduser())
+        except RuntimeError:
+            raise ValueError(f"Give the full output path for {option.name}.") from None
+    label, equals, file = value.partition("=") if option.name == "cohort" else ("", "", value)
     if not file.startswith("/") and option.kind not in ("output", "switch", "int", "float") and not option.choices and (
             option.kind == "path" or re.search(r"^(?:~|\.\.?)/|\.(?:vcf|bcf|bed|bam|cram|tsv|csv|txt|ped|fam|fa|fasta)(?:\.gz)?$", file)):
         path = Path(file).expanduser()
@@ -649,7 +676,51 @@ def assign(script: Script, text: str, values: dict, *, more=False) -> dict:
     if value != "no":
         values = {key: old for key, old in values.items()
                   if old == "no" or not any({option.name, key} <= set(names) and key != option.name for names in script.exclusive)}
-    return {**values, option.name: value}
+    values = {**values, option.name: value}
+    _keeps_inputs(script, values, defaults=False)
+    return values
+
+
+def inputs(script: Script, values: dict) -> list[str]:
+    """The files that the script reads, as far as a full path shows it."""
+    paths = []
+    for item in script.options:
+        if item.kind == "output":
+            continue
+        given = values.get(item.name, "")
+        for part in [given] if isinstance(given, str) else given:
+            path = part.partition("=")[2] if item.name == "cohort" else part
+            if path.startswith("/"):
+                paths.append(path)
+    return paths
+
+
+def _keeps_inputs(script: Script, values: dict, *, defaults=True) -> list[str]:
+    """A script opens its result for writing before it reads, so the same path would empty the input."""
+    read = inputs(script, values)
+    outputs = []
+    for item in script.options:
+        if item.kind != "output":
+            continue
+        given = values.get(item.name, item.default if defaults else None)
+        if not given or given == BY_SCRIPT:
+            continue
+        for path in [given] if isinstance(given, str) else given:
+            result = os.path.expanduser(path)
+            if (os.path.realpath(result) in map(os.path.realpath, read)
+                    or not os.path.isabs(result) and os.path.basename(result) in map(os.path.basename, read)):
+                raise ValueError(f"{item.name}={result} is also a file that the script reads, and would be overwritten. "
+                                 "Choose another name for the result.")
+            if os.path.lexists(result):
+                raise ValueError(f"{result} is already there and would be overwritten. Choose another name for the result, "
+                                 "or move the old file first.")
+            outputs.append(result)
+    return outputs
+
+
+def _output_guard(outputs: list[str]) -> str:
+    """Recheck in the job directory after any wait in the queue, including dangling links."""
+    return "".join(f"test ! -e {quote(path)} && test ! -L {quote(path)} && " for path in outputs)
 
 
 def unused(script: Script, question: str, values: dict) -> list[str]:
@@ -660,9 +731,10 @@ def unused(script: Script, question: str, values: dict) -> list[str]:
     return [number + percent for number, percent in numbers if number not in used]
 
 
-def describe(script: Script, values: dict, asked: dict) -> str:
+def describe(script: Script, values: dict, asked: dict, *, details: bool = False) -> str:
     lines = [f"\n{script.name} — {script.title}"]
-    lines += [f"  {line}" for line in _part(script, r"Behaviou?rs?")[:4]]
+    if details:
+        lines += [f"  {line}" for line in _part(script, r"Behaviou?rs?")[:4]]
     lines += [f"  Filter in the script — {text}" for text in script.filters]
     if script.options:
         lines.append("Settings")
@@ -737,6 +809,7 @@ def command(repo: Path, script: Script, values: dict, job: Job | None, *, setup=
     activate = [f"conda activate {name} &&"] if name else []
     if not script.readable:
         return _example(repo, script, activate, job)
+    guard = _output_guard(_keeps_inputs(script, values))
     if script.threads > job.cores:
         job = job.change(cores=script.threads)
     if script.workflow:
@@ -773,8 +846,10 @@ def command(repo: Path, script: Script, values: dict, job: Job | None, *, setup=
             after = ["The script asks its own questions" + (" — " + " / ".join(script.prompts) if any(script.prompts) else "")
                      + ". Keep the terminal open until it has finished."]
         else:
-            run, after = job.wrap(stem, words), [follow(stem)]
+            run, after = job.wrap(stem, words, guard=guard), [follow(stem)]
+            guard = ""
         extra = [job.limits]
+    run = guard + run
     if missing:
         warnings = [*warnings, f"{', '.join(missing)} is not listed in {file.name if file else 'any environment file'}, so the "
                     "script may stop at the start. Ask who wrote it which environment it needs."]
@@ -783,8 +858,9 @@ def command(repo: Path, script: Script, values: dict, job: Job | None, *, setup=
         result += about
     elif (found := _outputs(script, values))[1]:
         intro, outputs = found
+        # A setting with a default follows the general text. Only a needed one, such as a gene, makes it an example.
         other = [f"{name}={value}" for name, value in script.examples.items()
-                 if name not in values and any(value in line for line in outputs)]
+                 if name not in values and script.option(name).default is None and any(value in line for line in outputs)]
         result += [f"Result, as the README shows it for {' '.join(other)}" if other else "Result",
                    *([f"  {_filled(script, values, intro)}"] if intro else []),
                    *(f"  {_filled(script, values, line)}" for line in outputs)]

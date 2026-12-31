@@ -1,0 +1,13 @@
+##fileformat=VCFv4.2
+##source=invented_example
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##contig=<ID=chr1>
+##contig=<ID=chrX>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2	S3	S4	S5	S6
+chr1	500	.	A	G	.	PASS	.	GT	0/1	0/1	0/1	0/1	0/1	0/1
+chrX	2781479	.	G	A	.	PASS	.	GT	0/1	0/0	0/1	0/1	1/1	0/0
+chrX	2781480	.	T	C	.	PASS	.	GT	0/1	0/0	1/1	1/1	0	0/0
+chrX	5000000	.	C	T,G	.	PASS	.	GT	0/2	1/2	0/.	2	0/1	1|1
+chrX	100000000	.	T	C	.	PASS	.	GT	./.	./.	./.	.	.	./.
+chrX	155701382	.	A	G	.	PASS	.	GT	0/0	0/0	0/1	.	./.	0
+chrX	155701383	.	G	A	.	PASS	.	GT	0/1	1/1	0/0	0/1	0/0	0/0

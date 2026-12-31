@@ -1,0 +1,15 @@
+##fileformat=VCFv4.2
+##source=invented_example
+##FILTER=<ID=q10,Description="Invented low quality flag">
+##contig=<ID=chr1>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr1	100	.	A	G	.	PASS	.
+chr1	200	.	C	T	.	PASS	.
+chr1	300	.	A	C	.	PASS	.
+chr1	400	.	G	A	.	q10	.
+chr1	500	.	C	T,A	.	PASS	.
+chr1	600	.	AT	A	.	PASS	.
+chr1	700	.	T	C	.	.	.
+chr1	800	.	G	A,*	.	PASS	.
+chr1	900	.	T	A,TG	.	PASS	.
+chr1	1000	.	AC	GT	.	PASS	.

@@ -79,7 +79,8 @@ def recommend(catalog: Catalog, request: DepthRequest, vcf: str | None, *,
     if differences := request.differences():
         return "\n".join([f"\nNo script does exactly this yet. {PILOT} comes closest, but there is a difference.",
                           *(f"- {reason}" for reason in differences), "", "What you asked for.", chosen, request.example(), "",
-                          "To use the script as it is, answer no and all, or use --missing ignore --denominator all."]), False
+                          "To use the script as it is, start again and answer no and all, or use --missing ignore "
+                          "--denominator all."]), False
     setup = []
     if not _SAFE.fullmatch(path) or Path(path).name.split(".", 1)[0] != stem:
         # The output name comes from the input name, and a workflow can use a path without quotes.
@@ -87,7 +88,8 @@ def recommend(catalog: Catalog, request: DepthRequest, vcf: str | None, *,
         path = stem + suffix
     # Another cutoff than the default becomes part of the output name.
     default = str(request.threshold) == script.option("min_dp").default
-    table = f"{stem}.low_dp_counts{'' if default else '.*'}.tsv"
+    added = re.search(r"`(\.\w+?)<N>`", script.section)
+    table = f"{stem}.low_dp_counts{'' if default else added[1] + str(request.threshold) if added else '.*'}.tsv"
     result = [f"Result: {table}, without a header line. The columns are chromosome, position, number of low samples and "
               "their percentage of all samples."]
     text = [

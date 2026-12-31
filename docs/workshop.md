@@ -1,6 +1,6 @@
 # Spider workshop
 
-Rehearsal notes for the 45-minute session, kept from the 29 December 2026 review. The examples use SNPs_buddy at the bundled pin `5994c98a35251e3d7987499c5bf10f7fd31709e8`. No Spider allocation was started while writing them.
+Rehearsal notes for the 45-minute session, kept from the 29 December 2026 review. The commands were updated on 30 December 2026 and use the current SNPs_buddy folder. They need a new rehearsal. No Spider allocation was started while writing them.
 
 [Before the room fills](#before-the-room-fills) · [What to show and when](#what-to-show-and-when) · [Answer key](#answer-key-for-the-facilitator) · [Demo and fallback](#ten-minute-demo-and-fallback) · [Compute on Spider](#compute-on-spider)
 
@@ -18,15 +18,15 @@ LIT=/project/holstegelab/Software/lit-research-agent/bin/lit
 "$LIT" show 10.1186/s13024-018-0289-x --brief | grep -E '^  (Title|Source|Ids):'
 ```
 
-- [ ] In the second tab, start in the **parent** of the Python package. Check for `cohort_af_pvalues.py` and the full revision at the top of this page. Check the projected view for private paths, including the Git export line.
+- [ ] In the second tab, check that the short command works. If it does not, run `pip install --no-deps -e .` once in the folder below. Check for `cohort_af_pvalues.py`. Check the projected view for private paths.
 
 ```bash
 cd /project/holstegelab/Share/ai_buddy
 conda activate ai_buddy
-python -B -m ai_buddy catalog --search cohort_af
+ai_buddy scripts --search cohort_af
 ```
 
-- [ ] Rehearse questions 1–3 of `ai_buddy_pre_workshop_checklist.md` by trying both requests below, then repeating the first with **no**. Expect exit codes **0, 4, 3** in that order. Check each with `echo $?` immediately afterwards. A rejection should list candidates and stop. If lookup fails, the pin changes without a fresh rehearsal, or the wording differs unexpectedly, use the printed fallback. This session uses the built-in questionnaire. It needs no model weights, GPU or job submission.
+- [ ] Rehearse questions 1–3 of `ai_buddy_pre_workshop_checklist.md` by trying both requests below, then repeating the first with **no**. Expect exit codes **0, 4, 3** in that order. Check each with `echo $?` immediately afterwards. A rejection should list candidates and stop. If lookup fails, SNPs_buddy changes without a fresh rehearsal, or the wording differs unexpectedly, use the printed fallback. This session uses the built-in questions. It needs no model weights, GPU or job submission.
 
 ### What to show and when
 
@@ -64,21 +64,21 @@ python -B -m ai_buddy catalog --search cohort_af
 **26–32 · Frequencies by group.** Run this request alone. Enter each reply at its prompt.
 
 ```bash
-python -B -m ai_buddy ask "Compare allele frequencies between groups A and B" \
-  --vcf /example/demo.vcf --cohort A=/example/a.tsv --cohort B=/example/b.tsv
+ai_buddy "Compare allele frequencies between groups A and B" \
+  --vcf /example/demo.vcf --cohort A=/example/a.tsv --cohort B=/example/b.tsv --details
 ```
 
-**yes → 2 → yes → 0** confirms scope, sample ID column, header and no depth filter. The worksheet has no depth measurements. The earlier outline and catalog example use **30**, which would require DP. Point to both cohorts, `--min-dp 0` and `cohort_af_pvalues.py`. Circle **Reviewed command**. Ask which allele the script counts and whether the groups overlap. The printed **0.75** uses a different example. Show the worksheet’s **0.5 and 0.5** as hand calculations. Stop at the recommendation.
+**yes → 2 → yes → 0** (the example files do not exist, so the program asks for the column and header instead of showing them) confirms scope, sample ID column, header and no depth filter. The worksheet has no depth measurements. The earlier outline uses **30**, which would require DP. Point to both cohorts, `--min-dp 0` and `cohort_af_pvalues.py`. Circle **Reviewed command** on the printed worksheet, and explain that the command itself says NOT REVIEWED. Ask which allele the script counts and whether the groups overlap. The printed **0.75** uses a different example. Show the worksheet’s **0.5 and 0.5** as hand calculations. Stop at the recommendation.
 
 **32–36 · Whole-file carrier count.** Ask the room to watch for the group labels.
 
 ```bash
-python -B -m ai_buddy ask "Count carriers of each alternate allele" --request-change
+ai_buddy "Count carriers of each alternate allele"
 ```
 
-**yes → diploid → exclude** confirms only the narrower whole-file question. Circle **Change preview**. Exit 4 is expected. Point to `"scope": "whole"`. The worksheet has three carriers overall, one in A and two in B. Group-specific proportions still need group membership, a rule for repeated samples and a denominator of genotyped people per group. The pilot’s multiallelic example counts three carriers of ALT 1 and one of ALT 2. The labels refer to alleles.
+The assistant answers at once that no script counts carriers, and why allele frequencies are not the same. Circle **Change preview** on the printed worksheet. Exit 4 is expected, because no script does this. Point to “A homozygote counts once”. The worksheet has three carriers overall, one in A and two in B. Group-specific proportions still need group membership, a rule for repeated samples and a denominator of genotyped people per group. The pilot’s multiallelic example counts three carriers of ALT 1 and one of ALT 2. The labels refer to alleles.
 
-**Stop at the preview.** Leave out `--queue`. Never run the displayed analysis commands on the invented paths. Keep questions guided. If someone asks for cases only or PASS with DP 50, the assistant either stops or names the words it cannot cover and asks whether to continue. Answer **no**. An age-adjusted regression also needs a different analysis.
+**Stop there.** Never run the displayed analysis commands on the invented paths. Keep questions guided. If someone asks for cases only or PASS with DP 50, the assistant either stops or names the words it cannot cover and asks whether to continue. Answer **no**. An age-adjusted regression also needs a different analysis.
 
 **If the terminal fails**, read “I can suggest allele frequencies and missingness for each group” and “I can preview a carrier count across the file.” Have pairs circle the two worksheet choices and name what is missing. **If five minutes behind**, give the case fractions, let pairs calculate controls and read the second summary aloud. Preserve the invented comparison and closing question.
 
@@ -86,10 +86,9 @@ python -B -m ai_buddy ask "Count carriers of each alternate allele" --request-ch
 
 ## Compute on Spider
 
-**Protect saved requests first.** A queue directory inside `$TMPDIR` disappears with the allocation, even after “Queued locally”. [Compute on Spider, section 5.2.4](https://doc.spider.surfsara.nl/en/latest/Pages/compute_on_spider.html#using-local-scratch) describes the lifetime of `$TMPDIR`.
+**Keep results out of `$TMPDIR`.** It disappears with the allocation. [Compute on Spider, section 5.2.4](https://doc.spider.surfsara.nl/en/latest/Pages/compute_on_spider.html#using-local-scratch) describes the lifetime of `$TMPDIR`.
 
-- For a real request, choose a persistent private directory with mode `0700` and confirm dispatcher intake before ending the session. Keep the SQLite ledger, private branches and delivery records on the dispatcher’s persistent local disk.
-- Use job scratch for disposable, I/O-heavy work. [The command builder](../ai_buddy/pilot.py) creates its work directory under the current directory. Starting in scratch puts the result there too. Copy verified outputs to approved persistent storage before exiting. A symlink to a shared VCF still reads the shared file.
+- Use job scratch for disposable, I/O-heavy work. The [printed command](../ai_buddy/pilot.py) writes to the current directory. Starting in scratch puts the result there too. Copy verified outputs to approved persistent storage before exiting. A symlink to a shared VCF still reads the shared file.
 
 ### Match the allocation to the task
 
@@ -97,12 +96,12 @@ Keep login-node checks small. Run Llama and isolated synthetic tests on a worker
 
 | Task | Recommendation for ai_buddy |
 |---|---|
-| CPU session | The [two-hour example](local.md#cpu-session) fits `normal`. Make the single node explicit with `--nodes=1`. For testing, `short` allows two jobs per user, up to eight cores per job and 12 hours. The eight-thread example already reaches its core limit. |
-| GPU session | The [four-CPU example](local.md#gpu-session) fits `gpu_a100_22c` with `--gpus=a100:1`. Confirm GPU access first. Switching to `gpu_a100_mig` requires reducing both CPU count and threads to at most three per slice. Check model fit in 20 GB of device memory and verify offload. See [GPUs on Spider](https://doc.spider.surfsara.nl/en/latest/Pages/gpu_on_spider.html). |
-| Whole-file analysis | Size the user’s batch job separately. The displayed depth workflow uses `--cores 1`. Keeping an eight-core Llama session or a GPU allocated for that scan wastes resources. |
+| CPU session | The [two-hour example](setup.md#cpu-session) fits `normal`. Make the single node explicit with `--nodes=1`. For testing, `short` allows two jobs per user, up to eight cores per job and 12 hours. The eight-thread example already reaches its core limit. |
+| GPU session | The [GPU example](setup.md#gpu-session) fits `gpu_a100_22c` with `--gpus=a100:1`. Confirm GPU access first. Switching to `gpu_a100_mig` requires reducing both CPU count and threads to at most three per slice. Check model fit in 20 GB of device memory and verify offload. See [GPUs on Spider](https://doc.spider.surfsara.nl/en/latest/Pages/gpu_on_spider.html). |
+| Whole-file analysis | Size the user’s batch job separately. The displayed depth workflow runs as one two-core Slurm job. Keeping an eight-core Llama session or a GPU allocated for that scan wastes resources. |
 
 ### Check on a worker before rollout
 
-1. Match `--threads` to `$SLURM_CPUS_PER_TASK` when set. Both session examples request `--mem=16G` for the node. This is host RAM. The Slurm wall time covers the session, while `--timeout 300` covers one reply including initial loading. See [Slurm resource options](https://slurm.schedmd.com/srun.html).
-2. Run the [isolated worker check](local.md#optional-linux-worker-check) and [synthetic rehearsal](handoff.md#run-offline-checks) on the intended partition. If isolation fails, keep publication disabled. For a persistence check, save an invented request and verify it can be reopened after the allocation ends.
+1. `--threads` follows `$SLURM_CPUS_PER_TASK` by itself. The session examples request 16 GB (CPU) or 48 GB (GPU) with `--mem`. This is host RAM. The Slurm wall time covers the session, while each reply, including the initial loading, may take 1,200 seconds. See [Slurm resource options](https://slurm.schedmd.com/srun.html).
+2. Run the [isolated worker check](setup.md#optional-linux-worker-check) and the [offline tests](setup.md#offline-tests) on the intended partition.
 3. Record the job ID before leaving. Use `/quit` for Llama and `exit` for the allocated shell. With the recorded ID in `job_id`, inspect [Slurm accounting](https://slurm.schedmd.com/sacct.html) using `sacct -j "$job_id" --format=JobID,Partition,AllocCPUS,Elapsed,MaxRSS,State,ExitCode`. Use the step rows, where available, to tune the next request.

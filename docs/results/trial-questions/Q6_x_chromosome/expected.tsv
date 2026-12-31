@@ -1,0 +1,6 @@
+chrom	pos	ref	alt	alt_copies	called_copies	alt_frequency
+chrX	2781480	T	C	4	9	0.4444
+chrX	5000000	C	T	2	6	0.3333
+chrX	5000000	C	G	3	6	0.5000
+chrX	100000000	T	C	0	0	NA
+chrX	155701382	A	G	1	7	0.1429

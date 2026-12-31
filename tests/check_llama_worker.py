@@ -9,11 +9,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ai_buddy.llama import LlamaError, agent_reply, clarification_session, clarify
+from ai_buddy.llama import ReplyError, llama_session
 
 
 # Only the model API is replaced. Let the production worker validate its
-# read-only mounts and exercise JSON, role selection and process boundaries.
+# read-only mounts and exercise JSON and process boundaries.
 STUB = '''
 import json
 import os
@@ -35,6 +35,7 @@ class Llama:
         assert Path.cwd() == Path("/tmp")
         Path("/tmp/one-session").touch(exist_ok=False)
         self.turn = 0
+        self.context = kwargs["n_ctx"]
         self.ready = True
 
     def reset(self):
@@ -49,25 +50,15 @@ class Llama:
         self.ready = False
         self.turn += 1
         assert options["response_format"]["type"] == "json_object"
-        if system.startswith("Independently review"):
-            result = {"role": "review", "length": len(question)}
-        elif system.startswith("Explain usage"):
-            result = {"role": "documentation", "length": len(question)}
-        else:
-            assert "goal" in options["response_format"]["schema"]["required"]
-            if self.turn == 2:
-                assert "Previous confirmed topic, only if relevant: low depth" in question
-            else:
-                assert "Previous confirmed topic" not in question
-            result = {"goal": f"Count samples {self.turn}", "inputs": ["VCF"],
-                      "unit": "one row per record", "output": "TSV", "questions": []}
+        assert options["response_format"]["schema"]["required"] == ["code"]
+        result = {"agent": system, "length": len(question), "context": self.context, "turn": self.turn}
         finish = "length" if question == "truncated" else "stop"
         return {"choices": [{"finish_reason": finish, "message": {"content": json.dumps(result)}}]}
 '''
 
 
 class IsolatedWorker(unittest.TestCase):
-    def test_three_separate_sessions_and_truncated_reply(self):
+    def test_one_session_with_separate_agents_and_a_truncated_reply(self):
         python = Path(sys.executable).resolve()
         stdlib = Path(sysconfig.get_path("stdlib")).resolve()
         if python.parent != Path("/usr/bin") or stdlib.parent != Path("/usr/lib"):
@@ -90,25 +81,16 @@ class IsolatedWorker(unittest.TestCase):
             model.write_bytes(b"invented placeholder")
             options = dict(model=model, runtime=runtime, threads=1, timeout=15)
             with patch.dict(os.environ, {"AI_BUDDY_TEST_MARKER": "invented"}):
-                result = clarify("How many samples per record?", **options)
-                self.assertEqual(result.output, "TSV")
-                for role in ("review", "documentation"):
-                    answer = agent_reply(role, "x" * 17000, **options)
-                    self.assertEqual(answer, {"role": role, "length": 17000})
-                with self.assertRaises(LlamaError):
-                    agent_reply("review", "truncated", **options)
                 for layers in (0, -1):
                     # Stub the device mounts as well as the model. This checks the
                     # worker protocol and model lifetime, never a hardware claim.
-                    with patch("ai_buddy.llama._gpu_mounts"), patch("sys.stderr"):
-                        if layers:
-                            for role in ("review", "documentation"):
-                                reply = agent_reply(role, "invented", **options, gpu_layers=layers)
-                                self.assertEqual(reply, {"role": role, "length": 8})
-                            self.assertEqual(clarify("Count samples?", **options, gpu_layers=layers).output, "TSV")
-                        with clarification_session(**options, gpu_layers=layers) as ask:
-                            self.assertEqual(ask("Count low DP?").goal, "Count samples 1")
-                            self.assertEqual(ask("What about missing?", previous="low depth").goal,
-                                             "Count samples 2")
-                            self.assertEqual(ask("New topic").goal, "Count samples 3")
+                    with (patch("ai_buddy.llama._gpu_mounts"), patch("sys.stderr"),
+                          llama_session(**options, gpu_layers=layers, context=32768) as session):
+                        schema = {"type": "object", "required": ["code"]}
+                        self.assertEqual(session.agent("Agent one", "x" * 60000, schema, 8192),
+                                         {"agent": "Agent one", "length": 60000, "context": 32768, "turn": 1})
+                        with self.assertRaises(ReplyError):
+                            session.agent("Agent two", "truncated", schema, 10)
+                        reply = session.agent("Agent two", "y", schema, 10)
+                        self.assertEqual((reply["agent"], reply["turn"]), ("Agent two", 3))
             self.assertEqual(model.read_bytes(), b"invented placeholder")

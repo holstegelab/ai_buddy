@@ -1,0 +1,16 @@
+##fileformat=VCFv4.2
+##source=invented_example
+##contig=<ID=chr1>
+##contig=<ID=chr2>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO
+chr1	100	.	G	A	.	PASS	.
+chr1	101	.	T	C	.	PASS	.
+chr1	198	.	ACGTA	A	.	PASS	.
+chr1	200	.	G	T	.	PASS	.
+chr1	200	.	G	GA	.	PASS	.
+chr1	201	.	T	C	.	PASS	.
+chr1	300	.	C	G	.	PASS	.
+chr1	301	.	A	G	.	PASS	.
+chr2	1	.	G	C	.	PASS	.
+chr2	50	.	T	A	.	PASS	.
+chr2	51	.	C	T	.	PASS	.

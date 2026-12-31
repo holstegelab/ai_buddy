@@ -18,7 +18,6 @@ def _default_repo() -> Path:
 DEFAULT_REPO = _default_repo()
 PILOT = "low_dp_counts.smk"
 COHORT = "cohort_af_pvalues.py"
-CARRIER = "carrier_counts.py"
 # The settings that the guided questions fill in. Without them the script is read like any other.
 NEEDS = {PILOT: ("vcf", "min_dp"),
          COHORT: ("vcf", "cohort", "output", "sample_column", "has_header", "min_dp")}

@@ -1,0 +1,4 @@
+chr1	100	200	region_a
+chr1	200	300	region_b
+chr2	0	50	region_c
+chr2	500	600	region_d

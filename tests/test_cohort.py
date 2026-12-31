@@ -1,7 +1,6 @@
 """Verify the display-only cohort interface on a tiny synthetic VCF."""
 
 import csv
-from hashlib import sha256
 from math import comb, isclose
 from pathlib import Path
 import shlex
@@ -9,47 +8,52 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
-import yaml
-
-from ai_buddy.catalog import COHORT, DEFAULT_REPO, Catalog, git_read
-from ai_buddy.pilot import DepthRequest, commands, recommend, recommend_cohort
-from tests.fakes import BASELINE
-
-
-DATA = yaml.safe_load(BASELINE.read_text())
-SNAPSHOT = Catalog(Path("/test repo"), DATA["revision"], DATA["scripts"])
+from ai_buddy.catalog import COHORT, DEFAULT_REPO
+from ai_buddy.pilot import recommend_cohort
+from tests.fakes import SNAPSHOT, needs_scripts
 
 
 def table(vcf="/demo.vcf", cohorts=("Demo=/demo.tsv",), *, column=2, header=True, min_dp=30):
     return recommend_cohort(SNAPSHOT, vcf, list(cohorts), sample_column=column,
-                            has_header=header, min_dp=min_dp)
+                            has_header=header, min_dp=min_dp, details=True)
 
 
 def argv(text):
-    return shlex.split(next(line for line in text.splitlines() if line.startswith("python -I")))
+    """What the shell of the job would run."""
+    outer = shlex.split(text[text.index("sbatch "):text.index("\n\nResult:")])
+    command = outer[outer.index("--wrap") + 1]
+    guard = "test ! -e cohort_af.tsv && test ! -L cohort_af.tsv && "
+    if not command.startswith(guard):
+        raise AssertionError("Missing output check inside the job.")
+    return shlex.split(command[len(guard):].replace("\\\n", ""))
 
 
+def options(words):
+    """Each option with its values, in any order."""
+    return sorted(" ".join(words[2:]).replace(" --", "\n--").split("\n"))
+
+
+@needs_scripts
 class CohortTests(unittest.TestCase):
-    def test_statistics_warnings_and_pair_count_precede_export(self):
+    def test_warnings_stay_in_the_short_text(self):
         text = table(cohorts=[f"C{i}=/example/{i}.tsv" for i in range(10)])
-        for warning in ("Manual review", "0/2", "Fisher", "45 pairwise comparisons", "partial table"):
-            self.assertLess(text.index(warning), text.index("git --no-replace-objects"))
+        self.assertIn("45 pairwise comparisons", text)
+        short = text.split("Script version")[0]
+        for warning in ("0/2", "p-values below", "FILTER", "incomplete"):
+            self.assertIn(warning, short)
 
-    @patch("subprocess.Popen", side_effect=AssertionError("unexpected execution"))
-    def test_explicit_choices_and_quoted_paths(self, popen):
+    def test_explicit_choices_and_quoted_paths(self):
         vcf = "/made up/$(example) $x; ' odd.vcf.gz"
         names = ["Cases=/made up/a=1.tsv", "Ctrls=/made up/quotes ' and spaces.tsv.gz"]
         text = table(vcf, names, column=1, header=False, min_dp=0)
-        self.assertIn(SNAPSHOT.revision, text)
         self.assertIn("No depth filter", text)
         self.assertIn("cohort_af.tsv", text)
-        self.assertEqual(argv(text), ["python", "-I", "-B", COHORT, "--vcf", vcf,
-                                     "--cohort", names[0], "--cohort", names[1],
-                                     "--sample-column", "1", "--min-dp", "0", "--output", "cohort_af.tsv"])
+        words = argv(text)
+        self.assertEqual(words[:2], ["python", str(SNAPSHOT.repo / COHORT)])
+        self.assertEqual(options(words), sorted([f"--vcf {vcf}", f"--cohort {names[0]}", f"--cohort {names[1]}",
+                                                 "--sample-column 1", "--min-dp 0", "--output cohort_af.tsv"]))
         self.assertIn("--has-header", argv(table()))
-        popen.assert_not_called()
 
     def test_invalid_cohort_definitions(self):
         for choices in ({"cohorts": []}, {"cohorts": ["A=/a", "A=/b"]}, {"cohorts": ["A_vs_B=/a"]},
@@ -60,35 +64,12 @@ class CohortTests(unittest.TestCase):
             with self.subTest(choices=choices), self.assertRaises(ValueError):
                 table(**choices)
 
-    def test_provisional_observed_commands_remain_distinct(self):
-        observed = DepthRequest(10, "ignore", "observed")
-        message, match = recommend(SNAPSHOT, observed, None, empty="NA")
-        self.assertFalse(match)
-        self.assertIn("NA", message)
-        self.assertNotIn("Clarify", message)
-        text = commands(SNAPSHOT.repo, SNAPSHOT.revision, None, git_dir=Path("candidate's repo.git"),
-                        observed=True)
-        self.assertLess(text.index('git_dir="$PWD"'), text.index('cd --'))
-        self.assertNotIn("rerun ask", text)
-        self.assertEqual(text.count("denominator=observed"), 2)
-        self.assertEqual(text.count('--git-dir "$git_dir"'), 2)
-        self.assertNotIn(str(SNAPSHOT.repo), text)
-
-
-@unittest.skipUnless((DEFAULT_REPO / ".git").exists(), "optional sibling checkout absent")
-class InspectedCohortSource(unittest.TestCase):
-    def inspected_source(self):
-        source = git_read(DEFAULT_REPO, "cat-file", "blob", f"{SNAPSHOT.revision}:{COHORT}").encode()
-        # Never execute newly supplied code because a catalog entry alone changed.
-        self.assertEqual(sha256(source).hexdigest(),
-                         "7f7f1469817b8778975b9d23db1d3636e8972cf8e70ec20e028245b24e75d52e")
-        return source
-
+@needs_scripts
+class CurrentCohortScript(unittest.TestCase):
     def test_known_bad_gt_and_extreme_fisher_tail_are_not_validated(self):
-        # Document the reviewed version's failures separately from valid AF.
+        # The warnings in pilot.py say this. Remove them there when SNPs_buddy has fixed it.
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
-            (folder / COHORT).write_bytes(self.inspected_source())
             names = [f"S{i}" for i in range(40)]
             for label, group in (("A", names[:20]), ("B", names[20:])):
                 (folder / f"{label}.tsv").write_text("\n".join(group) + "\n")
@@ -103,7 +84,7 @@ class InspectedCohortSource(unittest.TestCase):
                            + "".join(f"chr1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t" + "\t".join(calls) + "\n"
                                      for pos, calls in enumerate(rows, 1)))
             args = argv(table(str(vcf), [f"{g}={folder}/{g}.tsv" for g in "AB"], column=1, header=False, min_dp=0))
-            subprocess.run([sys.executable, *args[1:]], cwd=folder, capture_output=True, check=True,
+            subprocess.run([sys.executable, "-B", *args[1:]], cwd=folder, capture_output=True, check=True,
                            env={"HOME": work, "PATH": "/usr/bin:/bin", "TMPDIR": work}, timeout=10)
             with (folder / "cohort_af.tsv").open() as handle:
                 extreme, invalid = csv.DictReader(handle, delimiter="\t")
@@ -116,12 +97,10 @@ class InspectedCohortSource(unittest.TestCase):
             self.assertEqual((invalid["AF_A"], invalid["missingness_pct_A"]), ("0", "95"))
 
     def test_help_and_synthetic_example(self):
-        source = self.inspected_source()
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
-            (folder / COHORT).write_bytes(source)
             env = {"HOME": work, "PATH": "/usr/bin:/bin", "TMPDIR": work}
-            help_text = subprocess.check_output([sys.executable, "-IB", COHORT, "--help"],
+            help_text = subprocess.check_output([sys.executable, "-IB", str(DEFAULT_REPO / COHORT), "--help"],
                                                 cwd=folder, env=env, text=True, timeout=10)
             inputs = {
                 folder / "test $x.vcf": """##fileformat=VCFv4.2
@@ -142,7 +121,7 @@ chr1\t103\t.\tAC\tA\t.\tPASS\t.\tGT:DP\t0/0:30\t0/1:30\t1/1:30\t0/1:30\t1/1:30
             args = argv(table(str(vcf), [f"Cases={one}", f"Controls={two}"]))
             for option in (arg for arg in args if arg.startswith("--")):
                 self.assertIn(option, help_text)
-            result = subprocess.run([sys.executable, *args[1:]], cwd=folder, env=env,
+            result = subprocess.run([sys.executable, "-B", *args[1:]], cwd=folder, env=env,
                                     capture_output=True, text=True, check=True, timeout=10)
             self.assertIn("duplicate sample", result.stderr)
             self.assertIn("not present", result.stderr)

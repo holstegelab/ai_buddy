@@ -7,5 +7,16 @@ __pycache__/
 *.gguf
 .env
 *.vcf*
+!/docs/results/trial-questions/Q1_heterozygous_calls/input.vcf
+!/docs/results/trial-questions/Q1_heterozygous_calls/broken_input.vcf
+!/docs/results/trial-questions/Q2_transitions_transversions/input.vcf
+!/docs/results/trial-questions/Q3_usable_genotypes/input.vcf
+!/docs/results/trial-questions/Q4_read_balance/input.vcf
+!/docs/results/trial-questions/Q5_variants_per_region/input.vcf
+!/docs/results/trial-questions/Q6_x_chromosome/input.vcf
+*.egg-info/
 *.bcf*
 .snakemake/
+
+/SNPs_buddy-fix-plan.md
+/docs/results/review-plan.md

@@ -214,14 +214,23 @@ class LocalTeam:
 
 # Checked against platform.claude.com on 30 December 2026. A different returned model stops the work.
 RATES = Rates("claude-opus-5-6", Decimal("4"), Decimal("20"))
-MAX_TOKENS, MARGIN = 12000, Decimal("0.02")
+# Thinking counts toward this limit, so it is about twice the longest reply that a role may give.
+MAX_TOKENS, MARGIN = 24000, Decimal("0.02")
 _STOPS = {
-    "held": "An earlier call for this request has no confirmed cost yet. Check it in the Claude Console and "
-            "record it before trying again, see docs/using.md.",
-    "approval_required": "This request would pass $5. A bioinformatician has to approve more first.",
+    "held": "An earlier call for this request has no confirmed cost yet. ai_buddy costs shows which one and how to "
+            "record it. Then try again.",
+    "approval_required": "This request would pass $5. Ask a bioinformatician. If they agree, ai_buddy costs shows "
+                         "how to allow more.",
     "request_limit": "This request would pass $10, the maximum for one request.",
-    "monthly_limit": "Your monthly allowance for automatic requests is used up.",
+    "monthly_limit": "The personal or shared monthly allowance cannot cover this call.",
+    "balance_unknown": "The shared lab balance is unknown. Ask the administrator to check AI_BUDDY_LAB_LEDGER "
+                       "and the current UTC month, or use --writer local.",
 }
+
+
+_CUT = {"refusal": "Claude declined this request.",
+        "max_tokens": f"The reply of Claude was cut off at {MAX_TOKENS} tokens, so it cannot be used. Ask for a smaller script.",
+        "schema_enforcement_failed": "The reply of Claude did not have the agreed form, so it cannot be used."}
 
 
 class ClaudeTeam:
@@ -244,6 +253,8 @@ class ClaudeTeam:
         options = dict(model=RATES.model, system=system, messages=message,
                        output_config={"effort": "medium", "format": {"type": "json_schema", "schema": schema}})
         # A long run can cross into the next billing month.
+        if self.ledger.shared is None:
+            raise AgentError(_STOPS["balance_unknown"])
         self.ledger.set_month(self.ledger.clock().astimezone(timezone.utc).strftime("%Y-%m"), allowance=self.allowance)
         calls = self.ledger.history(self.request_id)
         previous = calls[-1]["id"] if calls else None
@@ -271,8 +282,8 @@ class ClaudeTeam:
                     outcome = "timeout"
                 raise AgentError("The call to Claude failed. It is not repeated because it may be charged.") from None
             outcome, usage = "invalid", _usage(reply)
-            if getattr(reply, "stop_reason", None) == "refusal":
-                raise AgentError("Claude declined this request.")
+            if problem := _CUT.get(getattr(reply, "stop_reason", None)):
+                raise AgentError(f"{problem} The call was charged and is not repeated.")
             try:
                 data = json.loads(_text(reply, RATES, 65536))
             except (ValueError, RecursionError):
@@ -283,6 +294,7 @@ class ClaudeTeam:
         finally:
             self.ledger.finish(decision.call_id, outcome=outcome, **usage)
             # Exact tokens at the published price settle the call. Unknown usage keeps the full reservation.
-            estimate = self.ledger.history(self.request_id)[-1]["estimated"]
+            estimate = next(call["estimated"] for call in self.ledger.history(self.request_id)
+                            if call["id"] == decision.call_id)
             if estimate is not None:
                 self.ledger.reconcile(decision.call_id, estimate)

@@ -45,9 +45,9 @@ class Job:
     def flags(self) -> str:
         return f"-p {self.partition} -c {self.cores} -t {self.time}"
 
-    def wrap(self, name: str, command: list[str]) -> str:
+    def wrap(self, name: str, command: list[str], *, guard: str = "") -> str:
         """One sbatch command with an option on each line. The job uses the active conda environment."""
-        return (f"sbatch {self.flags} -J {name} -o {name}.%j.log --wrap {quote(lines(command))}")
+        return f"sbatch {self.flags} -J {name} -o {name}.%j.log --wrap {quote(guard + lines(command))}"
 
     def script(self, name: str, command: str) -> str:
         """The text of a job file, for a command that is too long to paste."""

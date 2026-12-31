@@ -2,7 +2,9 @@
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from glob import glob
 import hashlib
 import json
 import os
@@ -10,69 +12,101 @@ from pathlib import Path
 import re
 import signal
 import sqlite3
+import subprocess
 import sys
 from time import perf_counter, sleep
 
 from .agents import AgentError, ClaudeTeam, LocalTeam
 from .budget import Ledger
 from . import carriers, library, newscript, samples
-from .catalog import CARRIER, COHORT, CatalogError, DEFAULT_REPO, PILOT
+from .catalog import COHORT, CatalogError, DEFAULT_REPO, PILOT
 from .client import hosted_client
 from .library import Catalog, load_catalog
 from .llama import AGENT_CONTEXT, CONTEXT, LlamaError, QuestionError, llama_session
-from .pilot import DepthRequest, check_cohorts, input_stem, recommend, recommend_cohort
-from .scope import (carrier_conflict, cohort_conflict, depth_conflict, unused_carriers, unused_cohort,
-                    unused_depth)
+from .pilot import DepthRequest, check_cohorts, recommend, recommend_cohort
+from .scope import cohort_conflict, depth_conflict, unused_cohort, unused_depth
 from .spider import IN_MEMORY, PARTITIONS, STREAM, Job
 
 
-SCOPES = {
-    "carriers": carriers.PURPOSE,
-    "low-depth": ("Whole multi-sample VCF, one row per record, count and percentage with FORMAT/DP "
-                  "strictly below a threshold, no other filters or sample subsets"),
-    "cohort-af": ("Filtered VCF and one sample list per group. The table has one row per SNP allele with the allele "
-                  "frequency and missingness per group, and an odds ratio and Fisher p-value per pair of groups"),
-}
-# The same three calculations in the words that people read on the screen.
-PLAIN = {
-    "carriers": ("Count the samples that carry each alternate allele. A sample with 1/1 counts once.\n"
-                 "This is only right if every sample has two copies, so not for Y, MT, or X in males.\n"
-                 "Missing and partly missing genotypes are left out. All samples and variants in the VCF are used."),
-    "low-depth": ("For each site in your VCF, count the samples with low read depth and give their percentage.\n"
-                  "The whole file and all samples are used, without other filters."),
-    "cohort-af": ("Compare allele frequencies between groups of samples. For each SNP allele you get the frequency and the\n"
-                  "percentage of missing samples per group, and an odds ratio and p-value for each pair of groups.\n"
-                  "You need a VCF that is already filtered and one list of samples per group."),
-}
-SCRIPTS = {"carriers": CARRIER, "low-depth": PILOT, "cohort-af": COHORT}
-DEPTH_CHOICES = {
-    "threshold": "Below how many reads is the depth too low? For example, 10 means 0 to 9 reads.",
-    "missing": "Some samples have no depth at a site. Do they count as low?",
-    "denominator": "Divide by all samples, or only by the samples with a depth (observed)?\n"
-                   "  With depths 8, 10 and missing, and 10 as the limit, all gives 1 of 3 (33%) and observed gives 1 of 2 (50%).",
-}
-EMPTY_CHOICE = {"empty": "What should the table show for a site where no sample has a depth? "
-                         "NA, leave the row out (skip), or 0% (zero)?"}
-CARRIER_CHOICES = {
-    "ploidy": "Does every sample have two copies?",
-    "missing_gt": "Leave out missing and partly missing genotypes?",
-}
-COHORT_CHOICES = {
-    "vcf": "What is the full path of your VCF?",
-    "cohort": "Give the first group as NAME=/full/path.tsv, such as Cases=/path/to/cases.tsv.",
-    "sample_column": "Which column of the sample lists has the sample names? Count from 1.",
-    "header": "Does the first line of every sample list hold column names?",
-    "min_dp": "How many reads does a genotype need at least? 0 uses every genotype.",
-}
+@dataclass(frozen=True)
+class Guided:
+    """One calculation with guided questions. Everything that is specific to it is here and in its function below."""
+
+    script: str
+    scope: str  # For a model that compares it with a question
+    plain: str  # For the person at the screen
+    choices: tuple[str, ...]  # The options that belong to it, in the order they are asked
+    job: Job
 
 
-ALLOWED = {
-    "missing": ("ignore", "low"), "denominator": ("all", "observed"), "empty": ("NA", "skip", "zero"),
-    "ploidy": ("diploid",), "missing_gt": ("exclude",), "header": ("yes", "no"),
+GUIDED = {
+    "low-depth": Guided(
+        PILOT,
+        "Whole multi-sample VCF, one row per record, count and percentage with FORMAT/DP "
+        "strictly below a threshold, no other filters or sample subsets",
+        "For each site in your VCF, count the samples with low read depth and give their percentage.\n"
+        "The whole file and all samples are used, without other filters.",
+        ("vcf", "threshold", "missing", "denominator", "empty"), STREAM),
+    "cohort-af": Guided(
+        COHORT,
+        "Filtered VCF and one sample list per group. The table has one row per SNP allele with the allele "
+        "frequency and missingness per group, and an odds ratio and Fisher p-value per pair of groups",
+        "Compare allele frequencies between groups of samples. For each SNP allele you get the frequency and the\n"
+        "percentage of missing samples per group, and an odds ratio and p-value for each pair of groups.\n"
+        "You need a VCF that is already filtered and one list of samples per group.",
+        ("vcf", "cohort", "sample_column", "header", "min_dp"), IN_MEMORY),
 }
-# At a prompt, "missing" is a yes or no question. The option keeps its own two words.
-SPOKEN = {"missing": {"no": "ignore", "yes": "low"}}
-NUMBERS = ("threshold", "sample_column", "min_dp")
+SCRIPTS = {task: guided.script for task, guided in GUIDED.items()}
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One question. The answers are the values of its option, or the lowest whole number."""
+
+    text: str
+    help: str  # Shown after "I don't know". The invented depths 8, 10 and missing are the same as in the README.
+    answers: tuple[str, ...] | int | None = None
+    spoken: tuple[str, ...] = ()  # At a prompt, a yes or no instead of the two words of the option
+
+
+CHOICES = {
+    "vcf": Choice("What is the path of your VCF?",
+                  "The path of your VCF. In its folder, realpath my.vcf.gz prints it. The Tab key completes a name."),
+    "threshold": Choice(
+        "Below how many reads is the depth too low? For example, 10 means 0 to 9 reads.",
+        "A sample counts as low when it has fewer reads than this number. There is no value that is right for "
+        "every dataset. The examples use 10. Ask whoever made the VCF which depth they trust.", 1),
+    "missing": Choice(
+        "Some samples have no depth at a site. Do they count as low?\n"
+        "  no is what the existing script does. yes needs a new script.",
+        "For depths 8, 10 and missing, and 10 as the limit, one sample is low with no and two with yes. "
+        "A sample without a depth was often not measured at that site.", ("ignore", "low"), ("no", "yes")),
+    "denominator": Choice(
+        "Divide by all samples, or only by the samples with a depth (observed)?\n"
+        "  With depths 8, 10 and missing, and 10 as the limit, all gives 1 of 3 (33%) and observed gives 1 of 2 (50%).\n"
+        "  all is what the existing script does. observed needs a new script.",
+        "all also counts the samples without a depth in the total, so many missing depths make the percentage "
+        "smaller. observed leaves them out of the total.", ("all", "observed")),
+    "empty": Choice(
+        "What should the table show for a site where no sample has a depth? NA, leave the row out (skip), or 0% (zero)?",
+        "At some sites no sample has a depth, so a percentage does not exist. NA keeps the row and says so, "
+        "skip leaves the row out, zero writes 0, which looks like good coverage.", ("NA", "skip", "zero")),
+    "cohort": Choice(
+        "Give the first group as NAME=PATH, such as Cases=/path/to/cases.tsv.",
+        "One file per group, with one sample per line. Give the name you want in the result, an equals sign "
+        "and the path, such as Cases=/path/to/cases.tsv."),
+    "sample_column": Choice(
+        "Which column of the sample lists has the sample names? Count from 1.",
+        "Look at the first line of your file with head -n 1. Count the columns from the left until "
+        "the one with the names that are also in the VCF.", 1),
+    "header": Choice(
+        "Does the first line of every sample list hold column names?",
+        "Answer yes if the first line holds column names and no if it already holds a sample.", ("yes", "no")),
+    "min_dp": Choice(
+        "How many reads does a genotype need at least? 0 uses every genotype.",
+        "A genotype with fewer reads than this counts as missing. 0 uses every genotype. The "
+        "script uses 30 by default. A higher number is stricter and loses more samples.", 0),
+}
 UNSURE = re.compile(r"\?+|help|(?:idk|dunno|(?:i am |i'm )?(?:not (?:\w+ )?sure|unsure)|(?:i have )?no (?:idea|clue)|(?:i )?forgot"
                     r"|(?:i )?(?:don'?t|do not|can'?t|cannot) (?:know|remember))"
                     r"(?: (?:it|them|that|this|which one|the (?:number|name|column)|column (?:numbers?|names?)))?(?: by heart)?"
@@ -84,33 +118,8 @@ def _unsure(value: str) -> bool:
     return bool(UNSURE.fullmatch(" ".join(value.replace("\u2019", "'").split())))
 
 
-# Shown after "I don't know". The invented depths 8, 10 and missing are the same as in the README.
-HELP = {
-    "threshold": "A sample counts as low when it has fewer reads than this number. There is no value that is right for "
-                 "every dataset. The examples use 10. Ask whoever made the VCF which depth they trust.",
-    "missing": "For depths 8, 10 and missing, and 10 as the limit, one sample is low with no and two with yes. "
-               "A sample without a depth was often not measured at that site.",
-    "denominator": "all also counts the samples without a depth in the total, so many missing depths make the percentage "
-                   "smaller. observed leaves them out of the total.",
-    "empty": "At some sites no sample has a depth, so a percentage does not exist. NA keeps the row and says so, "
-             "skip leaves the row out, zero writes 0, which looks like good coverage.",
-    "ploidy": "diploid means two copies in every sample, such as 0/1. That is right for chromosomes 1 to 22. "
-              "It is not right for Y, the mitochondria, or X in males.",
-    "missing_gt": "exclude leaves out calls such as ./. and 0/. because the carrier status is unknown. "
-                  "It is the only option that has been worked out.",
-    "vcf": "The full path of your VCF, starting with /. In its folder, realpath my.vcf.gz prints it.",
-    "cohort": "One file per group, with one sample per line. Give the name you want in the result, an equals sign "
-              "and the full path, such as Cases=/path/to/cases.tsv.",
-    "sample_column": "Look at the first line of your file with head -n 1. Count the columns from the left until "
-                     "the one with the names that are also in the VCF.",
-    "header": "Answer yes if the first line holds column names and no if it already holds a sample.",
-    "min_dp": "A genotype with fewer reads than this counts as missing. 0 uses every genotype. The "
-              "script uses 30 by default. A higher number is stricter and loses more samples.",
-}
-CARRIER_HELP = f"{HELP['ploidy']} {HELP['missing_gt']}"
 SCOPE_HELP = ("Answer yes if the description above gives the table you want. Answer no if it calculates something else, "
               "or uses other samples or filters.")
-QUESTIONS = {"low-depth": DEPTH_CHOICES, "carriers": CARRIER_CHOICES, "cohort-af": COHORT_CHOICES}
 LLAMA_ROOT = Path(__file__).resolve().parents[2] / "llama"
 MODELS = {
     "cpu": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
@@ -120,7 +129,7 @@ MODELS = {
 SMALL_GPU_MODEL = "Meta-Llama-3.1-8B-Instruct-Q5_K_M.gguf"
 # Seconds to read the exact text before it goes to Claude.
 PAUSE = 10
-COMMANDS = ("ask", "scripts", "catalog")
+VCF = (".vcf", ".vcf.gz")
 USAGE = 'ai_buddy "QUESTION" [options], see ai_buddy --help'
 SHORT_HELP = """\
 Turn a question about a VCF into a command that you check and run yourself.
@@ -129,9 +138,11 @@ Turn a question about a VCF into a command that you check and run yourself.
   ai_buddy "What percentage of samples have low depth at each site?" --vcf /path/to/my.vcf.gz
   ai_buddy              ask for the question
   ai_buddy scripts      list the scripts that can be used
+  ai_buddy check        test that the guided questions still fit your SNPs_buddy folder
+  ai_buddy costs        show what Claude has cost you
 
 Common options
-  --vcf PATH            your VCF, with its full path
+  --vcf PATH            your VCF
   --script NAME         use this script
   --set NAME=VALUE      a setting of that script, repeat for more
   --details             also show job limits, conda setup and how to check the result
@@ -142,23 +153,28 @@ Common options
 Keep sample names out of the question. All options: ai_buddy --help-all"""
 
 
-def _parser():
-    parser = argparse.ArgumentParser(prog="ai_buddy", description=__doc__, usage=USAGE)
-    sub = parser.add_subparsers(dest="action", required=True)
-    listing = sub.add_parser("scripts", prog="ai_buddy scripts", aliases=["catalog"], help="List the scripts in the SNPs_buddy folder.")
-    listing.add_argument("--search", help="Show only scripts with this text.")
-    ask = sub.add_parser("ask", prog="ai_buddy", allow_abbrev=False, add_help=False,
-                         usage=USAGE,
-                         formatter_class=argparse.RawDescriptionHelpFormatter)
+def _parser(action: str):
+    if action != "ask":
+        parser = argparse.ArgumentParser(prog=f"ai_buddy {action}", description=ACTIONS[action])
+        if action == "scripts":
+            parser.add_argument("--search", help="Show only scripts with this text.")
+        if action == "costs":
+            parser.add_argument("--charged", nargs=2, metavar=("CALL", "USD"),
+                                help="Record what the Claude Console shows for a call without a known cost.")
+            parser.add_argument("--approve", nargs=2, metavar=("REQUEST", "USD"),
+                                help="For a bioinformatician. Allow a request to cost up to this amount, at most 10.")
+        else:
+            parser.add_argument("--repo", type=Path, default=DEFAULT_REPO, help="SNPs_buddy folder (default the one next to ai_buddy).")
+        return parser
+    ask = argparse.ArgumentParser(prog="ai_buddy", allow_abbrev=False, add_help=False, usage=USAGE,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ask.add_argument("-h", "--help", action="version", version=SHORT_HELP, help="Show the common options.")
     ask.add_argument("--help-all", action="help", help="Show all options.")
-    for command in (listing, ask):
-        command.add_argument("--repo", type=Path, default=DEFAULT_REPO, help="SNPs_buddy folder (default the one next to ai_buddy).")
-        command.add_argument("--timings", action="store_true",
-                             help="Show how long reading the scripts and each model reply took.")
-    ask.add_argument("question", nargs="?", help="Your question, between quotes and without sample names.")
-    ask.add_argument("--task", choices=SCOPES, help="Choose one of the guided questions yourself.")
-    ask.add_argument("--vcf", help="Full path of your VCF. Only its header is read.")
+    ask.add_argument("--repo", type=Path, default=DEFAULT_REPO, help="SNPs_buddy folder (default the one next to ai_buddy).")
+    ask.add_argument("--timings", action="store_true", help="Show how long reading the scripts and each model reply took.")
+    ask.add_argument("question", nargs="*", help="Your question, without sample names.")
+    ask.add_argument("--task", choices=GUIDED, help="Choose one of the guided questions yourself.")
+    ask.add_argument("--vcf", help="Your VCF. Only its header is read.")
     ask.add_argument("--details", action="store_true", help="Also show job limits, conda setup and how to check the result.")
     ask.add_argument("--non-interactive", action="store_true", help="Never ask. Show which options are still needed.")
     ask.add_argument("--script", metavar="NAME", help="Use this script from the SNPs_buddy folder.")
@@ -170,15 +186,13 @@ def _parser():
     llama.add_argument("--runtime", type=Path, help="Another conda folder with llama-cpp-python.")
     llama.add_argument("--threads", type=int, help="CPU threads (default the cores of the Slurm job, otherwise 4).")
     llama.add_argument("--gpu-layers", type=int, help="Model layers on the GPU, -1 for all (default with --llama gpu).")
-    llama.add_argument("--timeout", type=float, default=120, help="Seconds that a reply may take, if more than the usual 1200.")
+    llama.add_argument("--timeout", type=float, default=1200,
+                       help="Seconds to wait for one reply of the local model (default 1200, at most 3600).")
     depth = ask.add_argument_group("guided question low-depth")
     depth.add_argument("--threshold", type=int, help="Depths below this number of reads are low.")
     depth.add_argument("--missing", choices=["ignore", "low"], help="Whether a missing depth counts as low.")
     depth.add_argument("--denominator", choices=["all", "observed"], help="Divide by all samples or by those with a depth.")
     depth.add_argument("--empty", choices=["NA", "skip", "zero"], help="With observed, what to show if no sample has a depth.")
-    carrier = ask.add_argument_group("guided question carriers")
-    carrier.add_argument("--ploidy", choices=["diploid"], help="Confirm that every sample has two copies.")
-    carrier.add_argument("--missing-gt", choices=["exclude"], help="Confirm that missing and partly missing genotypes are left out.")
     cohort = ask.add_argument_group("guided question cohort-af")
     cohort.add_argument("--cohort", action="append", metavar="NAME=TSV", help="A group and its sample list. Repeat for each group.")
     cohort.add_argument("--sample-column", metavar="COLUMN",
@@ -186,8 +200,8 @@ def _parser():
     cohort.add_argument("--header", choices=["yes", "no"], help="Whether the first line of the sample lists holds column names.")
     cohort.add_argument("--min-dp", type=int, help="Reads that a genotype needs at least. 0 uses every genotype.")
     job = ask.add_argument_group("Spider job")
-    job.add_argument("--cores", type=int, help="CPU cores, each with 8 GB memory (default 2, or 4 for cohort-af).")
-    job.add_argument("--time", metavar="HH:MM:SS", help="Longest run time (default 12 hours, or 24 for cohort-af).")
+    job.add_argument("--cores", type=int, help="CPU cores, each with 8 GB memory (default 2 for low depth, otherwise 4).")
+    job.add_argument("--time", metavar="HH:MM:SS", help="Longest run time (default 12 hours for low depth, otherwise 24).")
     job.add_argument("--partition", choices=PARTITIONS, help="Spider partition (default normal).")
     new = ask.add_argument_group("new script")
     new.add_argument("--writer", choices=["auto", "local", "claude", "off"], default="auto",
@@ -195,7 +209,7 @@ def _parser():
                           "otherwise Claude if ANTHROPIC_API_KEY is set.")
     new.add_argument("--scripts", type=Path, metavar="DIR",
                      help="Private folder for new scripts (default ~/ai_buddy_scripts).")
-    return parser
+    return ask
 
 
 def _list(catalog: Catalog, search: str = ""):
@@ -206,7 +220,8 @@ def _list(catalog: Catalog, search: str = ""):
         task = _task(catalog, name)
         lines = [f"{name} — {script.title}", *([f"Settings — {settings}"] if settings else []),
                  *([f"Guided questions — ai_buddy --task {task}"] if task else [])]
-        if search.casefold() in "\n".join([*lines, script.section, SCOPES.get(task, ""), PLAIN.get(task, "")]).casefold():
+        about = [GUIDED[task].scope, GUIDED[task].plain] if task else []
+        if search.casefold() in "\n".join([*lines, script.section, *about]).casefold():
             print("\n  ".join(lines))
             found = True
     if not found:
@@ -218,22 +233,63 @@ def _names(titles: dict[str, str]):
         print(f"  {name} — {title}")
 
 
+def _full(text: str, endings: tuple[str, ...] = ()) -> str:
+    """The full path of a file. A name in this folder or below ~ is completed if the file is there."""
+    if not text or not text.isprintable():
+        raise ValueError("Give the path without quotes or special characters.")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        if not path.exists():
+            raise ValueError(f"{text} is not in this folder, {Path.cwd()}. Give the full path, starting with /. "
+                             "In the folder of the file, realpath NAME prints it.")
+        path = path.absolute()
+    if endings and not path.name.endswith(endings):
+        raise ValueError(f"{path.name} does not end in {' or '.join(endings)}.")
+    if str(path) != text:
+        print(f"Using {path}")
+    if not path.exists():
+        print(f"Check this: {path} is not on this machine, so nothing in it was checked. Look for a typing mistake.")
+    return str(path)
+
+
+def _group(text: str) -> str:
+    name, equals, path = text.partition("=")
+    if not equals or not path:
+        raise ValueError("Give a name, an equals sign and the path, such as Cases=/path/to/cases.tsv.")
+    return f"{name}={_full(path)}"
+
+
 def _parse(key: str, value: str):
-    if key in NUMBERS:
-        if not value.isascii() or not value.isdigit() or len(value) > 9:
-            raise ValueError("Enter a whole number.")
+    choice = CHOICES[key]
+    if isinstance(choice.answers, int):
+        if not value.isascii() or not value.isdigit() or len(value) > 9 or int(value) < choice.answers:
+            raise ValueError(f"Enter a whole number of {choice.answers} or more.")
         return int(value)
     if key == "vcf":
-        input_stem(value)
-        return value
+        return _full(value, VCF)
     if key == "cohort":
-        check_cohorts([value])
+        check_cohorts([value := _group(value)])
         return value
-    value = "NA" if key == "empty" and value.lower() == "na" else value.lower()
-    value = SPOKEN.get(key, {}).get(value, value)
-    if value not in ALLOWED[key]:
-        raise ValueError(f"Answer {' or '.join(SPOKEN.get(key) or ALLOWED[key])}.")
+    value = "NA" if value.lower() == "na" else {"y": "yes", "n": "no"}.get(value.lower(), value.lower())
+    if value in choice.spoken:
+        value = choice.answers[choice.spoken.index(value)]
+    if value not in choice.answers:
+        raise ValueError(f"Answer {' or '.join(choice.spoken or choice.answers)}.")
     return value
+
+
+def _first(args):
+    """Check the options before the first question, so that no answers are lost on a wrong option."""
+    if args.vcf is not None:
+        args.vcf = _full(args.vcf, VCF)
+    if args.cohort:
+        args.cohort = [_group(item) for item in args.cohort]
+        check_cohorts(args.cohort)
+    for key in ("threshold", "min_dp"):
+        if getattr(args, key) is not None and getattr(args, key) < CHOICES[key].answers:
+            raise ValueError(f"Use a whole number of {CHOICES[key].answers} or more for --{key.replace('_', '-')}.")
+    if args.set and args.script is None:
+        raise ValueError("Add --script NAME, so that it is clear which script --set belongs to.")
 
 
 def _prompt(text: str, parse, help_text: str, default=None):
@@ -260,34 +316,33 @@ def _yes(text: str, help_text: str) -> bool:
     return _prompt(text + " [yes/no]", parse, help_text)
 
 
-def _answers(args, choices: dict[str, str], count: bool = False) -> bool:
+def _answers(args, keys, count: bool = False) -> bool:
     """Ask what the options left open. With count, show how many questions there are."""
-    open_ones = [key for key in choices if getattr(args, key) is None]
+    open_ones = [key for key in keys if getattr(args, key) is None]
     for number, key in enumerate(open_ones, 1):
+        choice = CHOICES[key]
         if args.non_interactive:
-            values = "|".join(ALLOWED.get(key, ())) or ("NUMBER" if key in NUMBERS else "...")
-            print(f"{choices[key]}\n  --{key.replace('_', '-')} {values}")
+            values = "NUMBER" if isinstance(choice.answers, int) else "|".join(choice.answers or ()) or "..."
+            print(f"{choice.text}\n  --{key.replace('_', '-')} {values}")
             continue
         if key == "denominator" and args.missing == "low":
             # The only total that fits, because a sample that counts as low also has to be in the total.
             print("Samples without a depth count as low, so the percentage divides by all samples.")
             args.denominator = "all"
             continue
-        answers = f" [{'/'.join(SPOKEN.get(key) or ALLOWED[key])}]" if key in ALLOWED else ""
+        answers = f" [{'/'.join(choice.spoken or choice.answers)}]" if isinstance(choice.answers, tuple) else ""
         step = f"\n{number} of {len(open_ones)}  " if count and len(open_ones) > 1 else ""
-        value = _prompt(step + choices[key] + answers, lambda text: _parse(key, text), HELP[key])
+        value = _prompt(step + choice.text + answers, lambda text: _parse(key, text), choice.help)
         if key == "cohort":
             value = [value]
             while more := _prompt("Give the next group in the same way, or press Enter if there are no more.",
-                                  lambda text: check_cohorts([*value, text]) or text, HELP["cohort"], default=""):
+                                  lambda text: check_cohorts([*value, text := _group(text)]) or text, choice.help, default=""):
                 value.append(more)
         setattr(args, key, value)
     return not (open_ones and args.non_interactive)
 
 
 def _candidate(question: str) -> str | None:
-    if re.search(r"\b(carriers?|carrier_counts)\b", question, re.I):
-        return "carriers"
     if re.search(r"\b(cohort[_ -]?af|allele frequenc(?:y|ies)|cohort_af_pvalues)\b", question, re.I):
         return "cohort-af"
     if re.search(r"\b(depth|dp|coverage|low_dp_counts)\b", question, re.I):
@@ -297,7 +352,7 @@ def _candidate(question: str) -> str | None:
 
 def _clarify(task: str, calculation: str = "") -> int:
     print("Your question does not match this calculation, so no command was prepared.")
-    print(PLAIN[task])
+    print(GUIDED[task].plain)
     if calculation:
         print(calculation)
     print("Ask the question in other words, or change your answers or options.")
@@ -305,13 +360,13 @@ def _clarify(task: str, calculation: str = "") -> int:
 
 
 def _no_script(args, helper) -> int:
-    """Nothing in the folder does this. Say how to get further."""
+    """Nothing in the folder does this. Say how to get further, the easiest way first."""
+    print("Ask a bioinformatician whether a script for this exists elsewhere.")
     if helper is not None and args.writer == "off":
         print("To have a new script written, leave out --writer off.")
-    elif helper is None or _writer(args) is None:
-        print("To have a new script written, use --llama gpu on a GPU node. On a CPU node, --llama cpu with "
+    elif _writer(args) is None and (helper is not None or (LLAMA_ROOT / "models").is_dir()):
+        print("A model can also write a new script. Use --llama gpu on a GPU node. On a CPU node, --llama cpu with "
               "ANTHROPIC_API_KEY loaded uses Claude, which costs money.")
-    print("You can also ask a bioinformatician whether a script for this exists elsewhere.")
     return 4
 
 
@@ -319,12 +374,13 @@ def _covered(args, words: list[str], calculation: str = "") -> bool:
     """Never drop part of a question silently. A batch command stops, a person can agree."""
     if not words:
         return True
-    print("These words of your question would have no effect: " + ", ".join(words) + ".")
+    print("The calculation does not use these words of your question: " + ", ".join(words) + ".")
     if args.non_interactive:
         print("Change the options, or leave out the question text to use only the options.")
         return False
-    print(calculation or PLAIN[args.task])
-    return _yes("Continue without them?", "Answer yes if the calculation above is still what you want. "
+    print(calculation or GUIDED[args.task].plain)
+    return _yes("If they only describe your data, answer yes. Continue without them?",
+                "Answer yes if the calculation above is still what you want. "
                 "The listed words then have no effect. Answer no to stop here.")
 
 
@@ -333,14 +389,13 @@ def _job(args, default: Job) -> Job:
 
 
 def _depth(args, catalog: Catalog, helper=None) -> int:
-    if not _answers(args, DEPTH_CHOICES, count=True):
+    if not _answers(args, ("threshold", "missing", "denominator"), count=True):
         return 3
-    _vcf(args, "DP")
     request = DepthRequest(args.threshold, args.missing, args.denominator)
     if request.denominator == "observed" and args.empty is None:
         if args.non_interactive:
             print(request.example())
-        if not _answers(args, EMPTY_CHOICE):
+        if not _answers(args, ("empty",)):
             return 3
     calculation = request.text(args.empty)
     question = args.question or ""
@@ -348,41 +403,28 @@ def _depth(args, catalog: Catalog, helper=None) -> int:
         return _clarify("low-depth", calculation)
     if not _covered(args, unused_depth(question, request, args.empty), calculation):
         return _other_script(args, helper, "low-depth", calculation)
+    if args.vcf is None and not args.non_interactive and not request.differences():
+        args.vcf = _prompt("\n" + CHOICES["vcf"].text + " Press Enter to fill it in later.", lambda text: _parse("vcf", text),
+                           CHOICES["vcf"].help, "") or None
+    _vcf(args, "DP")
     message, match = recommend(catalog, request, args.vcf, empty=args.empty, job=_job(args, STREAM),
                                details=args.details)
     print(message)
     if match:
         return 0
-    result = _new_script(args, helper, "low-depth", [SCOPES["low-depth"], calculation], search=False)
+    result = _new_script(args, helper, "low-depth", [GUIDED["low-depth"].scope, calculation], search=False)
     return _no_script(args, helper) if result is None else result
 
 
-def _agree(args):
-    """The description of the carrier count names both choices, so one yes confirms them."""
-    args.ploidy, args.missing_gt = args.ploidy or "diploid", args.missing_gt or "exclude"
+CARRY = re.compile(r"\bcarr(?:y|ies|ying|iers?)\b", re.I)
 
 
-def _carriers(args, helper=None) -> int:
-    if args.vcf is not None and (not args.vcf.isprintable() or not args.vcf.startswith("/")
-                                 or not args.vcf.endswith(".vcf")):
-        raise ValueError("Give the full path of a VCF that ends in .vcf. Counting carriers does not work on a compressed file.")
-    if carrier_conflict(args.question or ""):
-        return _clarify("carriers")
-    if None in (args.ploidy, args.missing_gt):
-        print(PLAIN["carriers"])
-        if args.non_interactive:
-            _answers(args, CARRIER_CHOICES)
-            return 3
-        if not _yes("Is that what you need?", CARRIER_HELP):
-            return _clarify("carriers")
-        _agree(args)
-    if not _covered(args, unused_carriers(args.question or "")):
-        return _other_script(args, helper, "carriers")
-    _vcf(args, "GT")
+def _carriers(args, helper) -> int:
+    """SNPs_buddy has no script for this yet. Say so first, and offer the agreed definition as the start of a new one."""
     print("No script in your SNPs_buddy folder counts carriers per alternate allele yet. Allele frequencies are not the "
           "same, because they count copies and not samples.")
     print(carriers.EXAMPLE)
-    result = _new_script(args, helper, "carriers", [carriers.PURPOSE, carriers.EXAMPLE], search=False)
+    result = _new_script(args, helper, settled=[carriers.PURPOSE, carriers.EXAMPLE], search=False)
     return _no_script(args, helper) if result is None else result
 
 
@@ -390,8 +432,7 @@ def _configure_llama(args):
     if args.threads is None:
         cores = os.environ.get("SLURM_CPUS_PER_TASK", "")
         args.threads = min(int(cores), 128) if cores.isascii() and cores.isdigit() and int(cores) else 4
-    chosen = any(getattr(args, key) is not None for key in
-                 ("task", "empty", *DEPTH_CHOICES, *CARRIER_CHOICES, *COHORT_CHOICES))
+    chosen = any(getattr(args, key) is not None for key in ("task", *CHOICES))
     # Loading a model takes long, so without a question it stays open for more than one.
     if (args.llama or args.model) and not (args.question or args.non_interactive or args.script or args.set or chosen):
         args.session = True
@@ -477,21 +518,28 @@ def _allowance() -> Decimal:
         raise ValueError("Set AI_BUDDY_MONTHLY_USD to a number of dollars.") from None
 
 
+def _ledger(path: Path) -> Ledger:
+    shared = os.environ.get("AI_BUDDY_LAB_LEDGER")
+    if shared and not Path(shared).is_absolute():
+        raise ValueError("Set AI_BUDDY_LAB_LEDGER to the absolute path of the shared lab ledger.")
+    return Ledger(path, shared=Path(shared) if shared else None)
+
+
 def _claude_team(client, args, settled, work):
     home = Path.home() / ".ai_buddy"
     home.mkdir(mode=0o700, exist_ok=True)
-    # Only a digest of the question is stored. New wording by the local model stays the same request.
-    digest = hashlib.sha256(json.dumps([args.question, args.task, list(settled)]).encode()).hexdigest()
-    return ClaudeTeam(client, Ledger(home / "ledger.sqlite3"), digest, work.record, _allowance())
+    # Only a digest of the question is stored. Other capitals, punctuation or word order stay the same request,
+    # and so does new wording by the local model.
+    words = sorted(re.findall(r"\w+", (args.question or "").casefold()))
+    digest = hashlib.sha256(json.dumps([words, args.task, list(settled)]).encode()).hexdigest()
+    return ClaudeTeam(client, _ledger(home / "ledger.sqlite3"), digest, work.record, _allowance())
 
 
-def _new_script(args, helper, declined=None, settled=(), search=True, others={}) -> int | str | None:
+def _new_script(args, helper, declined=None, settled=(), search=True, others=None) -> int | str | None:
     """Return an exit code, the name of a guided task that fits after all, or None if nobody can write."""
     writer = _writer(args)
     if writer is None or helper is None:
         return None
-    if args.vcf is not None:
-        _absolute(args.vcf)
     local = LocalTeam(helper, args.model.name)
     with hosted_client(authorized=True) if writer == "claude" else nullcontext() as client:
         try:
@@ -500,9 +548,10 @@ def _new_script(args, helper, declined=None, settled=(), search=True, others={})
                 raise AgentError("Claude is not available. Load ANTHROPIC_API_KEY in this shell, unset "
                                  "ANTHROPIC_CUSTOM_HEADERS, and use the ai_buddy environment.")
             print("No SNPs_buddy script is used for this. The assistant looks at preparing a new one.")
-            existing = ({**{name: text for name, text in SCOPES.items() if name != declined}, **others} if search else {})
+            existing = ({**{name: guided.scope for name, guided in GUIDED.items() if name != declined},
+                         **(others or {})} if search else {})
             # The original wording is only ever given to the local model.
-            material = {"request": args.question or SCOPES[args.task], "already_settled": list(settled)}
+            material = {"request": args.question or GUIDED[args.task].scope, "already_settled": list(settled)}
             request = newscript.interview(local, material, _answer(args), existing)
         except AgentError as exc:
             print(str(exc))
@@ -553,12 +602,6 @@ def _local_words(args):
                                    [pair[0] for pair in pairs])
 
 
-def _absolute(path: str) -> str:
-    if not path.startswith("/") or not path.isprintable():
-        raise ValueError("Give a full path that starts with /.")
-    return path
-
-
 def _show(request):
     print("This is what I understood.")
     for label in ("goal", "input", "unit", "output"):
@@ -573,11 +616,9 @@ def _paths(args, design) -> dict[str, str]:
     vcfs = [item for item in design["inputs"] if ".vcf" in item["suffix"]]
     for item in design["inputs"]:
         path = args.vcf if args.vcf and vcfs == [item] else None
-        prompt = f"Full path for {item['name']} ({item['description']})? Press Enter to fill it in later. "
         if path is None and not args.non_interactive:
-            path = input(prompt).strip()
-            while path and not (path.startswith("/") and path.isprintable()):
-                path = input("Start with / and leave out quotes. " + prompt).strip()
+            path = _prompt(f"Path of {item['name']} ({item['description']})? Press Enter to fill it in later.", _full,
+                           "The file that the new script reads. The Tab key completes a name.", "")
         paths[item["name"]] = path or f"/path/to/{item['name']}{item['suffix']}"
     return paths
 
@@ -594,7 +635,7 @@ def _other_script(args, helper, task, calculation="") -> int:
 def _lookup(args) -> Catalog:
     start = perf_counter()
     catalog = load_catalog(args.repo)
-    if args.timings:
+    if getattr(args, "timings", False):
         print(f"Catalog lookup took {perf_counter() - start:.3f} s.", file=sys.stderr)
     if notice := library.behind(catalog.repo):
         print(notice)
@@ -624,25 +665,41 @@ def _match(args, helper, scripts, question) -> tuple[str | None, list]:
     return (reply["script"] if reply["script"] in (*scripts, "none") else None), [(item["name"], item["value"]) for item in reply["settings"]]
 
 
-def _library(args, catalog: Catalog, helper, question: str, *, skip=(), first=None, guided=True) -> int | str | None:
-    """Return an exit code, the name of a guided task, or None if no script in the folder fits."""
-    scripts = {name: script for name, script in catalog.scripts.items() if name not in skip}
+def _shortlist(args, scripts, helper, question: str, first) -> tuple[list[str], list] | int:
+    """At most four scripts, the best first, and the settings that a model pointed to. An exit code if none is chosen."""
     order, proposed = [name for _, name in library.rank(scripts, question)], []
+    # Two words of a name or title have to match. One common word such as "variant" is not a match.
+    weak = first is None and not library.rank(scripts, question, strong=True)
     if first is None and helper is not None and scripts:
         first, proposed = _match(args, helper, scripts, question)
         if first == "none":
             order = [name for _, name in library.rank(scripts, question, strong=True)]
+        weak = weak and first not in scripts
     if first in scripts:
         order = [first, *(name for name in order if name != first)]
     order = order[:4]
-    if not order:
-        return None
-    if args.non_interactive and args.script is None:
-        print("These scripts in SNPs_buddy may fit.")
-        for name in order:
-            print(f"  {name} — {scripts[name].title}")
-        print(f"To use one, add --script {order[0]} and its settings, such as --set name=value.")
-        return 3
+    if order and (weak or args.non_interactive and args.script is None):
+        print("No script in SNPs_buddy fits your question well. These come closest." if weak else
+              "These scripts in SNPs_buddy may fit.")
+        for number, name in enumerate(order, 1):
+            print(f"  {number} {name} — {scripts[name].title}")
+        if args.non_interactive:
+            print(f"To use one, add --script {order[0]} and its settings, such as --set name=value.")
+            return 3
+        choice = _prompt("Type a number to look at that script, or press Enter if none fits.",
+                         lambda text: _choice(None, None, text, len(order), least=1) or None,
+                         "Each line has the name of a script and what it does. Press Enter if none of them is what you want.", 0)
+        order = [order.pop(choice - 1), *order] if choice else []
+    return order, proposed
+
+
+def _library(args, catalog: Catalog, helper, question: str, *, skip=(), first=None, guided=True) -> int | str | None:
+    """Return an exit code, the name of a guided task, or None if no script in the folder fits."""
+    scripts = {name: script for name, script in catalog.scripts.items() if name not in skip}
+    found = _shortlist(args, scripts, helper, question, first)
+    if isinstance(found, int) or not found[0]:
+        return found if isinstance(found, int) else None
+    order, proposed = found
     chosen, values, asked = None, {}, {}
     while True:
         if chosen != order[0]:
@@ -658,7 +715,7 @@ def _library(args, catalog: Catalog, helper, question: str, *, skip=(), first=No
             script = scripts[chosen]
             asked = library.suggest(script, question, proposed)
             values = _given(args, script, asked)
-        print(library.describe(script, values, asked))
+        print(library.describe(script, values, asked, details=args.details))
         if left := library.unused(script, question, values):
             print(f"\nYour question mentions {', '.join(left)}, and no setting or fixed filter has this value.")
         for note in _no_effect(args, script, question, values):
@@ -680,6 +737,11 @@ def _library(args, catalog: Catalog, helper, question: str, *, skip=(), first=No
             order.insert(0, order.pop(choice - 1))
         else:
             values = choice
+    return _command(args, catalog, script, question, values)
+
+
+def _command(args, catalog: Catalog, script, question: str, values: dict) -> int:
+    """Ask what is still needed, check the whole, and show the command."""
     if script.readable:
         needed = script.missing(values)
         if not args.non_interactive:
@@ -693,17 +755,67 @@ def _library(args, catalog: Catalog, helper, question: str, *, skip=(), first=No
             return 3
     else:
         values = {}
+    for path in library.inputs(script, values):
+        if not os.path.exists(path):
+            print(f"Check this: {path} is not on this machine, so nothing in it was checked. Look for a typing mistake.")
+    if not _same_checks(args, script, question, values):
+        return 3
     if script.cluster and (args.cores or args.time or args.partition):
         print("The steps of this workflow set their own cores, time and partition, so yours are not used.")
-    job = _job(args, IN_MEMORY)
+    job = _job(args, next((item.job for item in GUIDED.values() if item.script == script.name), IN_MEMORY))
     print("\n" + library.command(catalog.repo, script, values, job, details=args.details))
     return 0
+
+
+def _same_checks(args, script, question: str, values: dict) -> bool:
+    """A script that the guided questions know gets their checks too when it is chosen by name."""
+    if not library.guided(script):
+        return True
+
+    def value(name):
+        return values.get(name, script.option(name).default)
+
+    if script.name == PILOT:
+        request = DepthRequest(int(value("min_dp")), "ignore", "all")
+        calculation = request.text()
+        words = unused_depth(question, request, None, region=bool(values.get("region")))
+        conflict = (depth_conflict(question, request) or args.missing == "low"
+                    or args.denominator == "observed" or args.empty is not None
+                    or args.threshold is not None and args.threshold != request.threshold)
+    else:
+        check_cohorts(values.get("cohort", []))
+        header = samples.vcf_header(values["vcf"]) if values.get("vcf") else None
+        try:
+            lists = samples.read(values.get("cohort", []))
+            column = samples.column(str(value("sample_column")), lists, header)
+            if value("has_header") == "no" and samples.has_header(lists, column, header):
+                print("Check this: the first line of your sample lists looks like column names. With has_header=no it is "
+                      "read as a sample.")
+            for note in samples.check(lists, column, value("has_header") == "yes", header):
+                print(note)
+        except samples.Unreachable:
+            column = int(value("sample_column"))
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("--header no", "--set has_header=no")) from None
+        settings = int(value("min_dp")), column, value("has_header") == "yes"
+        calculation = ""
+        conflict = cohort_conflict(question, *settings)
+        words = unused_cohort(question, *settings, [item.partition("=")[0] for item in values.get("cohort", [])])
+    if conflict:
+        print(f"Your question asks for something else than {script.name} does with these settings, so no command was "
+              "prepared. Change the settings or the question.")
+        return False
+    return _covered(args, words, calculation or GUIDED[_task_of(script.name)].plain)
+
+
+def _task_of(name: str) -> str:
+    return next(task for task, item in GUIDED.items() if item.script == name)
 
 
 def _no_effect(args, script, question: str, values: dict) -> list[str]:
     """Options and depths that this script would drop without a word."""
     notes = []
-    given = [key for key in dict.fromkeys(("vcf", *DEPTH_CHOICES, "empty", *CARRIER_CHOICES, *COHORT_CHOICES))
+    given = [key for key in CHOICES
              if getattr(args, key) is not None and not (key in ("vcf", "cohort", "min_dp") and script.option(key))]
     if given:
         notes.append(f"This script does not use {', '.join('--' + key.replace('_', '-') for key in given)}, so that has no effect.")
@@ -716,14 +828,14 @@ def _no_effect(args, script, question: str, values: dict) -> list[str]:
     return notes
 
 
-def _choice(script, values, text: str, count: int):
+def _choice(script, values, text: str, count: int, least: int = 2):
     if text.lower() in ("no", "n", "none"):
         return None
-    if text.lower() in ("yes", "y"):
+    if text.lower() in ("yes", "y") and script:
         return ""
-    if text.isascii() and text.isdigit():
-        if not 2 <= int(text) <= count:
-            raise ValueError("Type the number of one of the other scripts.")
+    if text.isascii() and text.isdigit() or script is None:
+        if not text.isdigit() or not least <= int(text) <= count:
+            raise ValueError(f"Type a number from {least} to {count}." if count > least else f"Type {least}, or no.")
         return int(text)
     return library.assign(script, text, values)
 
@@ -743,8 +855,8 @@ def _given(args, script, values: dict) -> dict:
     return values
 
 
-def _checked(script, option, text: str) -> str:
-    values = library.assign(script, f"{option.name}={text}", {})
+def _checked(script, option, text: str, others: dict) -> str:
+    values = library.assign(script, f"{option.name}={text}", {key: value for key, value in others.items() if key != option.name})
     if option.count and len(values[option.name]) != option.count:
         raise ValueError(f"{option.name} takes {option.count} values.")
     return text
@@ -773,12 +885,12 @@ def _needed(script, names, values: dict) -> dict:
     elif option.ask:
         such = " The script does not say if this is needed. Press Enter to leave it out."
     text = _prompt(f"{option.name}?" + (f" {option.help}" if option.help else "") + such,
-                   lambda text: _checked(script, option, text), explain, "" if option.ask else default)
+                   lambda text: _checked(script, option, text, values), explain, "" if option.ask else default)
     if option.ask and not text:
         return values
     values = library.assign(script, f"{option.name}={text}", values)
     while option.many == "append" and (more := _prompt(f"Another {option.name}? Press Enter to finish.",
-                                                       lambda text: _checked(script, option, text), explain, "")):
+                                                       lambda text: _checked(script, option, text, values), explain, "")):
         values = library.assign(script, f"{option.name}={more}", values, more=True)
     return values
 
@@ -792,7 +904,7 @@ def _suggestion(args, helper, question, previous) -> str | None:
     start = perf_counter()
     try:
         reply = LocalTeam(helper).reply("clarify", {
-            "question": question, **({"previous_topic": SCOPES[previous]} if previous else {})})
+            "question": question, **({"previous_topic": GUIDED[previous].scope} if previous else {})})
     except AgentError:
         # Suggestions are optional, so a bad reply costs neither the answer nor the loaded model.
         print("The local model gave no usable answer. Continuing with the built-in questions.")
@@ -811,25 +923,26 @@ def _suggestion(args, helper, question, previous) -> str | None:
     return _candidate(reply["goal"])
 
 
-def _vcf(args, field: str):
+def _vcf(args, field: str = ""):
     """Only the header of the VCF is read, by this program and never by a model."""
     header = samples.vcf_header(args.vcf) if args.vcf else None
-    if header and field not in header.formats:
+    if header is None and args.vcf and os.path.exists(args.vcf):
+        print(f"Check this: {args.vcf} cannot be read as a VCF, so nothing in it was checked.")
+    elif header and field and field not in header.formats:
         print(f"Check this: the header of your VCF has no FORMAT/{field}, which this calculation needs.")
+    return header
 
 
 def _sample_ids(args) -> bool:
     """Read what the files can answer. The printed IDs stay on this screen."""
-    header = samples.vcf_header(args.vcf)
-    if header is None:
-        print("The VCF is not on this machine, so the sample names are not compared. Check its path.")
+    header = _vcf(args)
     try:
         ready = _look_up(args, samples.read(args.cohort), header)
     except samples.Unreachable as exc:
         print(exc)
         if args.sample_column is not None:
             args.sample_column = _parse("sample_column", args.sample_column)
-        ready = _answers(args, {key: COHORT_CHOICES[key] for key in ("sample_column", "header")})
+        ready = _answers(args, ("sample_column", "header"))
     return _depth_filter(args, header) and ready
 
 
@@ -853,7 +966,7 @@ def _look_up(args, manifests, header) -> bool:
     if args.header is None:
         known = samples.has_header(manifests, args.sample_column, header)
         if known is None:
-            if not _answers(args, {"header": COHORT_CHOICES["header"]}):
+            if not _answers(args, ("header",)):
                 return False
         else:
             args.header = "yes" if known else "no"
@@ -873,11 +986,11 @@ def _depth_filter(args, header) -> bool:
     if args.min_dp is None and not args.non_interactive:
         wanted = {int(a or b) for a, b in _DEPTH.findall(args.question or "")}
         default = 0 if without else wanted.pop() if len(wanted) == 1 else None
-        text = COHORT_CHOICES["min_dp"]
+        text = CHOICES["min_dp"].text
         if default is not None:
             text += f" Press Enter for {default}" + ("." if without else " from your question.")
-        args.min_dp = _prompt(text, lambda value: _parse("min_dp", value), HELP["min_dp"], default)
-    return _answers(args, {"min_dp": COHORT_CHOICES["min_dp"]})
+        args.min_dp = _prompt(text, lambda value: _parse("min_dp", value), CHOICES["min_dp"].help, default)
+    return _answers(args, ("min_dp",))
 
 
 # A number counts as a depth only next to a depth word, so "at least 95% call rate" does not.
@@ -899,10 +1012,9 @@ def _better(scripts, question: str, name: str) -> bool:
 def _changed(args, name: str):
     """The guided choices do not fit this script. Never drop one silently."""
     print(f"{name} in your folder has other settings than the guided questions, so they are read from the code.")
-    given = [key for key in (*DEPTH_CHOICES, *COHORT_CHOICES, *CARRIER_CHOICES, "empty")
-             if key not in ("vcf", "cohort") and getattr(args, key) is not None]
+    given = [key for key in CHOICES if key not in ("vcf", "cohort") and getattr(args, key) is not None]
     if given:
-        raise ValueError(f"Leave out {', '.join('--' + key.replace('_', '-') for key in dict.fromkeys(given))}. "
+        raise ValueError(f"Leave out {', '.join('--' + key.replace('_', '-') for key in given)}. "
                          f"Give settings with --script {name} --set name=value.")
 
 
@@ -912,6 +1024,8 @@ def _find(args, catalog, helper, question, previous) -> int | str:
     task, declined = _candidate(question), ()
     if task and _better(scripts, question, SCRIPTS[task]):
         task = None
+    if task is None and CARRY.search(question) and not _better(scripts, question, ""):
+        return _carriers(args, helper)
     searched = task is None
     if searched:
         result = _library(args, catalog, helper, question)
@@ -930,15 +1044,13 @@ def _find(args, catalog, helper, question, previous) -> int | str:
             return result
         declined = (SCRIPTS[task],)
     elif task:
-        print(PLAIN[task])
+        print(GUIDED[task].plain)
         if args.non_interactive:
             print(f"If this is what you need, add --task {task} and the options below. "
                   "If not, leave out --non-interactive and answer no.")
-            _answers(args, QUESTIONS[task])
+            _answers(args, [key for key in GUIDED[task].choices if key != "empty"])
             return 3
         if _yes("Is that what you need?", SCOPE_HELP):
-            if task == "carriers":
-                _agree(args)
             return task
         declined = (SCRIPTS[task],)
         # The first search already offered every script, so the model does not repeat it.
@@ -958,10 +1070,10 @@ def _find(args, catalog, helper, question, previous) -> int | str:
 
 
 def ask(args, catalog: Catalog, *, helper=None, previous=None) -> int:
-    question = args.question or SCOPES.get(args.task)
+    question = args.question or (GUIDED[args.task].scope if args.task else "")
     if not question:
         if args.non_interactive:
-            print("Give a question between quotes, or choose one with --task.")
+            print("Give a question, or choose one with --task.")
             return 3
         question = input("What would you like to calculate? ").strip()
         args.question = question
@@ -969,12 +1081,11 @@ def ask(args, catalog: Catalog, *, helper=None, previous=None) -> int:
         raise ValueError("Please enter a question.")
     if len(question) > 4000:
         raise QuestionError("Use at most 4,000 characters for the question.")
-    if args.set and args.script is None:
-        raise ValueError("Add --script NAME, so that it is clear which script --set belongs to.")
     if args.script is not None:
         if args.task or args.script not in catalog.scripts:
             raise ValueError("Use --script without --task, and with one of these names.\n" + "\n".join(catalog.scripts))
-        return _library(args, catalog, None, question, first=args.script)
+        result = _library(args, catalog, None, question, first=args.script)
+        return 3 if result is None else result
     candidate = _candidate(question)
     if args.question and args.task and candidate and candidate != args.task:
         return _clarify(args.task)
@@ -987,27 +1098,20 @@ def ask(args, catalog: Catalog, *, helper=None, previous=None) -> int:
         _changed(args, SCRIPTS[args.task])
         result = _library(args, catalog, None, question, first=SCRIPTS[args.task], guided=False)
         return 3 if result is None else result
-    task = args.task
-    if task != "carriers" and SCRIPTS[task] not in catalog.scripts:
-        raise ValueError(f"{SCRIPTS[task]} is not in {catalog.repo}. Get the current SNPs_buddy there first.")
-    if task == "carriers":
-        if args.empty is not None or any(getattr(args, key) is not None
-                                         for key in (*DEPTH_CHOICES, *COHORT_CHOICES) if key != "vcf"):
-            raise ValueError("Counting carriers does not use depth or group options. Leave them out.")
-        return _carriers(args, helper)
-    if any(getattr(args, key) is not None for key in CARRIER_CHOICES):
-        raise ValueError("Use --ploidy and --missing-gt only with --task carriers.")
-    if task == "low-depth":
-        if any(getattr(args, key) is not None for key in COHORT_CHOICES if key != "vcf"):
-            raise ValueError("Counting low depth does not use group options. Leave them out.")
-        return _depth(args, catalog, helper)
-    if args.empty is not None or any(getattr(args, key) is not None for key in DEPTH_CHOICES):
-        raise ValueError("Comparing groups does not use --threshold, --missing, --denominator or --empty. Use --min-dp for a depth filter.")
+    guided = GUIDED[args.task]
+    if guided.script not in catalog.scripts:
+        raise ValueError(f"{guided.script} is not in {catalog.repo}. Get the current SNPs_buddy there first.")
+    if other := [key for key in CHOICES if key not in guided.choices and getattr(args, key) is not None]:
+        raise ValueError(f"{guided.script} does not use {', '.join('--' + key.replace('_', '-') for key in other)}. "
+                         "Leave that out.")
+    return (_depth if args.task == "low-depth" else _cohort)(args, catalog, helper)
+
+
+def _cohort(args, catalog: Catalog, helper=None) -> int:
     if args.non_interactive and (args.vcf is None or args.cohort is None):
-        _answers(args, COHORT_CHOICES)
+        _answers(args, GUIDED["cohort-af"].choices)
         return 3
-    _answers(args, {key: COHORT_CHOICES[key] for key in ("vcf", "cohort")})
-    check_cohorts(args.cohort)
+    _answers(args, ("vcf", "cohort"))
     if not _sample_ids(args):
         return 3
     header, question = args.header == "yes", args.question or ""
@@ -1058,31 +1162,90 @@ def _session(args) -> int:
             question = None
 
 
+ACTIONS = {"scripts": "List the scripts in the SNPs_buddy folder.",
+           "check": "Run the tests of ai_buddy on the SNPs_buddy folder next to it, for example after git pull there.",
+           "costs": "Show what your Claude requests cost. Nothing is sent."}
+
+
+def _check() -> int:
+    """The warnings and settings of the guided questions are written for the scripts as they were. The tests notice a change."""
+    folder = Path(__file__).resolve().parents[1]
+    done = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."], cwd=folder,
+                          capture_output=True, text=True)
+    counted = re.search(r"Ran (\d+) tests?", done.stderr)
+    if done.returncode == 0 and counted and "skipped" not in done.stderr:
+        print(f"All {counted[1]} tests pass. The guided questions fit the scripts in {DEFAULT_REPO}.")
+        return 0
+    print("\n".join(line for line in done.stderr.splitlines() if line.startswith(("FAIL", "ERROR", "Ran", "OK", "FAILED"))))
+    print(f"ai_buddy does not fit the scripts in {DEFAULT_REPO} at this moment, or its environment is not complete. "
+          "Show this to a bioinformatician. Until then, check every command with the README of SNPs_buddy.")
+    return 1
+
+
+def _costs(args) -> int:
+    path = Path.home() / ".ai_buddy" / "ledger.sqlite3"
+    if not path.is_file():
+        print("No request was sent to Claude from this account, so nothing was charged.")
+        return 0
+    ledger = _ledger(path)
+    if args.charged:
+        ledger.reconcile(int(args.charged[0]) if args.charged[0].isdigit() else 0, Decimal(args.charged[1]))
+    if args.approve:
+        ledger.record_approval(args.approve[0], Decimal(args.approve[1]))
+    print(ledger.overview())
+    return 0
+
+
+def _keys():
+    """Arrow keys at a prompt, and the Tab key to complete a file name."""
+    try:
+        import readline
+    except ImportError:
+        return
+    def complete(text, state):
+        found = sorted(glob(os.path.expanduser(text) + "*"))
+        return (found[state] + "/" * os.path.isdir(found[state])) if state < len(found) else None
+    readline.set_completer_delims(" \t\n=")
+    readline.set_completer(complete)
+    readline.parse_and_bind("tab: complete")
+
+
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] not in COMMANDS:
-        argv.insert(0, "ask")
-    args = _parser().parse_args(argv)
+    action = argv.pop(0) if argv and argv[0] in ("ask", *ACTIONS) else "ask"
+    parser = _parser(action)
+    args = parser.parse_intermixed_args(argv) if action == "ask" else parser.parse_args(argv)
     try:
-        if args.action == "ask":
+        if action == "check":
+            return _check()
+        if action == "costs":
+            return _costs(args)
+        if action == "ask":
+            args.question = " ".join(args.question) or None
             # When a Slurm session runs out of time, still record a call that was under way.
             signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+            if sys.stdin.isatty():
+                _keys()
             _configure_llama(args)
             _job(args, STREAM)  # Reject an impossible allocation before any question.
+            _first(args)
             if args.session:
                 return _session(args)
         catalog = _lookup(args)
-        if args.action != "ask":
+        if action == "scripts":
             _list(catalog, args.search or "")
             return 0
         with llama_session(**_llama_options(args)) if args.model else nullcontext() as helper:
             return ask(args, catalog, helper=helper)
     except CatalogError as exc:
         print(f"Cannot read the SNPs_buddy scripts. {exc}", file=sys.stderr)
-    except (LlamaError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
+    except (LlamaError, ValueError, InvalidOperation) as exc:
+        print(str(exc) or "Give the amount as a number, such as 0.26.", file=sys.stderr)
     except sqlite3.Error:
-        print("Cannot read your record of Claude costs, so nothing was sent. Check the folder ~/.ai_buddy.", file=sys.stderr)
+        print("Cannot verify Claude costs. Check ~/.ai_buddy and AI_BUDDY_LAB_LEDGER before trying again.", file=sys.stderr)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # The reader, such as head, has seen enough.
+        return 0
     except OSError:
         print("Cannot open a file. Check that you can read the SNPs_buddy folder and write in your folder for new scripts.", file=sys.stderr)
     except (EOFError, KeyboardInterrupt):

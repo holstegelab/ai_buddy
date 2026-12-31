@@ -55,8 +55,11 @@ def _state(path: Path):
 def _checksum(path: Path) -> str | None:
     if path.stat().st_size > HASH_LIMIT:
         return None
+    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
 
 
 def _now() -> str:

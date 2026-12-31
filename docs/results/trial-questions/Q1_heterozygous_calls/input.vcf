@@ -1,0 +1,13 @@
+##fileformat=VCFv4.2
+##source=invented_example
+##FILTER=<ID=q10,Description="Invented low quality flag">
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##contig=<ID=chr1>
+##contig=<ID=chr2>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2	S3	S4
+chr1	101	.	A	G	.	PASS	.	GT	0/1	0/0	./.	1/1
+chr1	205	.	C	T,G	.	PASS	.	GT	1/2	0/1	./.	2/2
+chr1	310	.	G	A	.	PASS	.	GT	0|1	0/.	./.	1|0
+chr1	422	.	T	C	.	PASS	.	GT	1/1	0/0	./.	0/0
+chr1	518	.	A	AT	.	PASS	.	GT	0/0	1|1	./.	0/1
+chr2	77	.	C	T	.	q10	.	GT	./1	0/1	./.	0/0

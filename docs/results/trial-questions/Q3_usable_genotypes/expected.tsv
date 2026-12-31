@@ -1,0 +1,6 @@
+chrom	pos	ref	alt	usable_samples	usable_percent
+chr1	1000	A	G	2	50.00
+chr1	2000	C	T	2	50.00
+chr1	3000	G	A	1	25.00
+chr1	4000	T	C	0	0.00
+chr1	4000	T	TA	3	75.00

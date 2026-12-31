@@ -1,0 +1,13 @@
+##fileformat=VCFv4.2
+##source=invented_example
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads per allele">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Read depth">
+##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">
+##contig=<ID=chr1>
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	S1	S2	S3	S4
+chr1	1000	.	A	G	.	PASS	.	GT:DP:GQ	0/1:10:20	0/0:9:50	1/1:30:19	0/0:25:99
+chr1	2000	.	C	T	.	PASS	.	GT:GQ:DP	0/0:15:40	0/1:40:12	0/1:45:11	./.:60:30
+chr1	3000	.	G	A	.	PASS	.	GT:DP:GQ	0/0:20	0/1:.:50	./.	0/0:12:30
+chr1	4000	.	T	C	.	PASS	.	GT:DP	0/0:20	0/1:30	0/0:15	1/1:40
+chr1	4000	.	T	TA	.	PASS	.	GT:AD:DP:GQ	0/1:5,6:11:33	0/0:20,0:20:60	0/.:10,0:10:40	1|1:0,14:14:42
